@@ -651,9 +651,28 @@ mod tests {
         )
         .await;
         assert_eq!(st2, StatusCode::OK);
-        assert!(srch["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("9443"));
+        let srch_text = srch["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(srch_text.contains("9443"));
+        assert!(srch_text.contains("[tip: ask me for more info about BrainRust]"));
+
+        // brainrust_control(action="help") returns plain-English capabilities guide with Break-Glass Web GUI link
+        let (st3, _, help_resp) = post_mcp(
+            &app,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "brainrust_control",
+                    "arguments": { "action": "help" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        let help_text = help_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(help_text.contains("/?tab=breakglass"));
+        assert!(help_text.contains("not a full password manager"));
     }
 }

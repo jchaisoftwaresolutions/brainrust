@@ -50,9 +50,9 @@ This single command:
 
 ## Web GUI & Break-Glass Preview
 
-| Vaults & Model Egress Lock | Settings & Quick Connect | Break-Glass Approval |
-|---|---|---|
-| ![Vaults Overview](docs/images/brainrust-web-gui-vaults.png) | ![Web GUI Settings](docs/images/brainrust-web-gui-settings.png) | ![Break-Glass Unlock](docs/images/brainrust-breakglass-unlock.png) |
+| Vaults & Quick Guide | Direct Break-Glass Save (Zero Chat Log) | Break-Glass Approval | Settings & Quick Connect |
+|---|---|---|---|
+| ![Vaults Overview](docs/images/brainrust-web-gui-vaults.png) | ![Break-Glass Direct Entry](docs/images/brainrust-web-gui-breakglass.png) | ![Break-Glass Unlock](docs/images/brainrust-breakglass-unlock.png) | ![Web GUI Settings](docs/images/brainrust-web-gui-settings.png) |
 
 ---
 

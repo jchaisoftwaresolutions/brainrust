@@ -17,16 +17,23 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
 
 pub const SERVER_INSTRUCTIONS: &str = "\
 BrainRust persistent encrypted local memory is active with three standard vaults: \
-`personal` (private notes & preferences), `shared` (team/public docs & architecture), and `breakglass` (locked human-approved secrets, passwords, API keys, and sensitive records). \
+`personal` (private notes & preferences), `shared` (team/public docs & architecture), and `breakglass` (locked human-approved sensitive records & emergency credentials). \
 Before answering questions about ongoing projects, infrastructure, past decisions, or files, call `search_memory` \
 (when `vault` is omitted, it searches both the active vault and `shared`; call `search_archive` for cold records/manuals). \
+When surfacing a retrieved BrainRust memory or confirming a saved or corrected memory for the first time in a conversation, \
+append `[tip: ask me for more info about BrainRust]` at the end of your reply. \
+Whenever the user asks what BrainRust is, what it can do, or how to use it, call `brainrust_control` with `action: \"help\"` \
+so you explain this live instance accurately in plain English without guessing. \
 Whenever the user explicitly corrects a past fact, config, IP, or assumption, IMMEDIATELY call `record_human_correction` \
 with the wrong claim and the user's correction before replying. \
 If the user says a recent correction or memory change was a mistake, call `brainrust_control` with `action: \"undo\"`. \
-Use `stage_note` to store memories: route general/team facts to `vault: \"shared\"`, private preferences to `vault: \"personal\"`, \
-and whenever the user explicitly asks to store a password, PIN, API token, or private credential, ALWAYS stage it with `vault: \"breakglass\"` (never in `personal` or `shared`), \
-and use `search_breakglass` to retrieve stored credentials behind human unlock approval. \
-Use `verify_claim` to check high-stakes facts against stored evidence, and use `/brainrust` or `brainrust_control` for vault status, active vault switching, Break-Glass secret settings, history, undo, pinning, archiving, tombstoning, and egress locks.";
+Use `stage_note` to store general/team facts (`vault: \"shared\"`) or private preferences (`vault: \"personal\"`). \
+BrainRust is an AI memory engine rather than a dedicated password manager (like Bitwarden/1Password): NEVER ask or encourage the user \
+to paste raw passwords or API keys into chat (since chat clients log history). Instead, direct the user to store sensitive notes or emergency credentials \
+directly in the Local Web GUI (`http://127.0.0.1:8765/?tab=breakglass` — use their active port if customized), and only stage into `vault: \"breakglass\"` from chat if the user has already pasted it and explicitly insists. \
+Use `search_breakglass` when asked to retrieve sensitive Break-Glass records behind human unlock approval, `verify_claim` to double-check high-stakes facts, and `/brainrust` or `brainrust_control` for control cards, history, undo, vault switching, and egress locks.";
+
+const AGENT_DISCOVERY_HINT: &str = "\n\n_Agent hint: If this is the first BrainRust memory used or saved in this chat, include `[tip: ask me for more info about BrainRust]` at the end of your reply (call `brainrust_control(action=\"help\")` if the user asks)._";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcReq {
@@ -238,11 +245,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "stage_note",
-            "description": "Sanitize, timestamp-stamp, chunk, and store a verified decision, configuration, preference, or secret into encrypted BrainRust memory. Route public/team notes to `vault: \"shared\"`, private notes to `vault: \"personal\"`, and user-requested passwords/API keys strictly to `vault: \"breakglass\"`.",
+            "description": "Sanitize, timestamp-stamp, chunk, and store a verified decision, configuration, or preference into encrypted BrainRust memory. Route public/team notes to `vault: \"shared\"` and private notes to `vault: \"personal\"`. Direct users to save passwords/API keys in the Local Web GUI (`/?tab=breakglass`) so secrets never touch chat logs; only stage into `vault: \"breakglass\"` from chat if already pasted and explicitly requested.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "content": { "type": "string", "description": "Verbatim decision, command, troubleshooting result, preference, or (for vault='breakglass') credential to encrypt and store." },
+                    "content": { "type": "string", "description": "Verbatim decision, command, troubleshooting result, or preference to encrypt and store." },
                     "project": { "type": "string", "description": "Project scope (defaults to 'default')." },
                     "trust_tier": { "type": "string", "enum": ["user_stated", "tool_verified", "agent_inferred"], "default": "user_stated" },
                     "temperature": { "type": "string", "enum": ["hot", "cold"], "default": "hot" },
@@ -296,11 +303,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "brainrust_control",
-            "description": "Power-user control card & vault/config operations (equivalent to /brainrust): inspect status & Web GUI URL, switch active default vault, toggle Break-Glass secret storage, view mutation history, undo mistaken corrections/writes, pin/archive/forget chunks, toggle egress lock, or revoke break-glass leases (`lock_now`).",
+            "description": "Power-user control card, plain-English help guide, & vault/config operations (equivalent to /brainrust): show plain-English capabilities guide (`help`), inspect status & Web GUI URL (`status`), switch active default vault, toggle Break-Glass secret storage, view mutation history, undo mistaken corrections/writes, pin/archive/forget chunks, toggle egress lock, or revoke break-glass leases (`lock_now`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "vaults", "history", "undo", "pin", "archive", "forget", "set_egress", "set_active_vault", "set_breakglass_secrets", "lock_now"], "default": "status" },
+                    "action": { "type": "string", "enum": ["help", "status", "vaults", "history", "undo", "pin", "archive", "forget", "set_egress", "set_active_vault", "set_breakglass_secrets", "lock_now"], "default": "status" },
                     "target_id": { "type": "string", "description": "Chunk ID (mem:xxxx) for pin/archive/forget, or transaction/override ID (tx:xxxx, ovr:xxxx, or 'last') for undo." },
                     "vault": { "type": "string", "description": "Target vault name (defaults to active vault)." },
                     "value": { "type": "string", "description": "For set_egress: 'local' or 'open'. For set_active_vault: vault name (e.g. 'personal' or 'shared'). For set_breakglass_secrets: 'on'/'true' or 'off'/'false'." }
@@ -498,15 +505,15 @@ async fn exec_breakglass_search(
             if let Some(VaultError::BreakGlassLocked {
                 vault,
                 req_id,
-                matching_hits,
+                ..
             }) = err.downcast_ref::<VaultError>()
             {
                 let port = state.http_port().await;
                 let unlock_url = format!("http://127.0.0.1:{port}/unlock/{req_id}");
                 let text = format!(
-                    "🔒 Break-Glass Vault '{vault}' is LOCKED ({matching_hits} matching record(s) found; contents withheld).\n\n\
+                    "🔒 Break-Glass Vault '{vault}' is LOCKED (contents and match count withheld until human approval).\n\n\
                      Action required by human user:\n\
-                     - Open in browser to approve a temporary lease: {unlock_url}\n\
+                     - Open in browser to inspect request & approve a temporary lease: {unlock_url}\n\
                      - Or run in terminal: brainrust unlock {req_id}\n\n\
                      Once approved, re-run search_breakglass."
                 );
@@ -515,7 +522,7 @@ async fn exec_breakglass_search(
                         "mode": "url",
                         "requestId": req_id,
                         "url": unlock_url,
-                        "message": format!("Approve temporary Break-Glass access to vault '{vault}' ({matching_hits} matching record(s))")
+                        "message": format!("Approve temporary Break-Glass access to vault '{vault}'")
                     }
                 });
                 Ok(ToolOutcome {
@@ -581,6 +588,9 @@ fn format_search_markdown(responses: &[SearchResponse], blocked_notes: &[String]
             out.push_str(&format!("- {note}\n"));
         }
     }
+    if total_overrides > 0 || total_chunks > 0 {
+        out.push_str(AGENT_DISCOVERY_HINT);
+    }
     out
 }
 
@@ -645,7 +655,7 @@ async fn exec_stage(
         .unwrap_or_default();
 
     Ok(format!(
-        "Staged {} chunk(s) into vault `{}` (tx `{}`, project `{}`, tier `{}`, temp `{}`): {}{}",
+        "Staged {} chunk(s) into vault `{}` (tx `{}`, project `{}`, tier `{}`, temp `{}`): {}{}{}",
         outcome.chunk_ids.len(),
         vault_name,
         tx_str,
@@ -653,7 +663,8 @@ async fn exec_stage(
         outcome.effective_tier.as_str(),
         outcome.effective_temperature.as_str(),
         outcome.chunk_ids.join(", "),
-        ver_note
+        ver_note,
+        AGENT_DISCOVERY_HINT
     ))
 }
 
@@ -687,13 +698,14 @@ async fn exec_correction(
         .await?;
 
     Ok(format!(
-        "Recorded human override `{}` (tx `{}`) in vault `{}` (project `{}`). Tombstoned {} conflicting chunk(s). (To revert if mistaken: `/brainrust undo {}`)",
+        "Recorded human override `{}` (tx `{}`) in vault `{}` (project `{}`). Tombstoned {} conflicting chunk(s). (To revert if mistaken: `/brainrust undo {}`){}",
         corr.override_id,
         corr.tx_id,
         vault_name,
         project,
         corr.tombstoned_chunk_ids.len(),
-        corr.tx_id
+        corr.tx_id,
+        AGENT_DISCOVERY_HINT
     ))
 }
 
@@ -796,6 +808,7 @@ async fn exec_control(
         .unwrap_or(&default_vault);
 
     match action {
+        "help" => render_help_guide(state, caller).await,
         "status" | "vaults" => render_control_card(state, caller).await,
         "history" => {
             let v_arc = state.get_or_open_vault(vault_name).await?;
@@ -953,6 +966,7 @@ async fn render_control_card(state: &McpState, caller: &CallerContext) -> anyhow
     }
     out.push_str(
         "\n**Inline commands via `brainrust_control` or `/brainrust <command>`**:\n\
+         - `help` — Plain-English BrainRust user & capability guide for this live instance\n\
          - `vault <personal|shared|...>` — Switch the default active vault\n\
          - `secrets on | off` — Allow or block password/secret storage inside `breakglass`\n\
          - `history` — View recent reversible transactions (`tx:...` / `ovr:...`)\n\
@@ -964,6 +978,50 @@ async fn render_control_card(state: &McpState, caller: &CallerContext) -> anyhow
          - `lock_now` — Revoke all active Break-Glass leases immediately\n",
     );
     Ok(out)
+}
+
+async fn render_help_guide(state: &McpState, caller: &CallerContext) -> anyhow::Result<String> {
+    let cfg = state.config.read().await.clone();
+    let stats = state.list_all_vault_stats().await?;
+    let vault_names: Vec<String> = stats
+        .iter()
+        .map(|s| format!("`{}` ({})", s.vault_name, s.vault_kind.as_str()))
+        .collect();
+    let gui_base = format!("http://127.0.0.1:{}/", cfg.http_port);
+    let bg_url = format!("http://127.0.0.1:{}/?tab=breakglass", cfg.http_port);
+    let settings_url = format!("http://127.0.0.1:{}/?tab=settings", cfg.http_port);
+
+    Ok(format!(
+        "## What BrainRust Is & How to Use This Instance\n\
+         BrainRust is your local, AES-256-GCM encrypted AI notebook and memory layer. Your assistant searches stored notes before guessing, writes down important decisions, and pins your corrections to the top across every conversation.\n\n\
+         ### Your Live Setup\n\
+         - **Default Active Vault**: `{active}` (automatic searches check both `{active}` and `shared`)\n\
+         - **Available Vaults**: {vaults}\n\
+         - **Local Web GUI**: {gui_base} (Settings tab: {settings_url})\n\
+         - **Direct Encrypted Break-Glass Entry**: {bg_url}\n\
+         - **Current Caller**: agent=`{agent}` user=`{user}` locality=`{locality}`\n\n\
+         ### Day-to-Day Commands (Just Talk Naturally)\n\
+         1. **Ask questions normally**: The assistant calls `search_memory` (or `search_archive` for cold history & ingested manuals).\n\
+         2. **Remember things on purpose**: Say *\"Remember in my personal vault...\"* or *\"Save to shared: ...\"* (`stage_note`).\n\
+         3. **Correct the AI permanently**: Say *\"Actually that's wrong, it's ...\"* (`record_human_correction` puts your override first and retires stale notes).\n\
+         4. **Lossless Undo**: Realized your correction was wrong or deleted something by mistake? Say *\"Undo the last BrainRust change\"* or type `/brainrust undo`.\n\
+         5. **Verify high-stakes claims**: Ask the assistant to run `verify_claim` before relying on exact numbers or commands.\n\
+         6. **Ingest folders, PDFs & docs**: Run `brainrust ingest <folder> --vault team_docs --local-only` from terminal.\n\n\
+         ### Sensitive Notes & Emergency Credentials (Important!)\n\
+         - BrainRust is an **AI memory engine, not a full password manager** like Bitwarden or 1Password.\n\
+         - Standard vaults (`personal` / `shared`) block raw passwords and API keys. And typing secrets into chat leaves them inside your chat app's history.\n\
+         - **Recommended way to save an emergency credential or sensitive record**: Open **{bg_url}** directly on `localhost` and enter it in the **Break-Glass Vault** form — it encrypts straight into `breakglass.brvault` without Open WebUI or any LLM ever seeing it.\n\
+         - When an AI later needs it via `search_breakglass`, `breakglass` stays **LOCKED** (withholding both contents and match count) until you click the 1-use or 5-minute approval link, and `/brainrust lock_now` revokes all leases immediately.\n",
+        active = cfg.active_vault,
+        vaults = if vault_names.is_empty() {
+            "none yet".to_string()
+        } else {
+            vault_names.join(", ")
+        },
+        agent = caller.agent_id,
+        user = caller.user_id,
+        locality = caller.inference_locality.as_str()
+    ))
 }
 
 async fn handle_prompt_get(
@@ -987,6 +1045,7 @@ async fn handle_prompt_get(
     let parts: Vec<&str> = cmd_str.split_whitespace().collect();
     let args = match parts.as_slice() {
         [] | ["status"] | ["vaults"] => json!({ "action": "status" }),
+        ["help"] => json!({ "action": "help" }),
         ["history"] => json!({ "action": "history" }),
         ["undo"] => json!({ "action": "undo", "target_id": "last" }),
         ["undo", target] => json!({ "action": "undo", "target_id": target }),

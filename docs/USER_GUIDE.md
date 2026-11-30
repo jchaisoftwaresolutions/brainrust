@@ -64,39 +64,42 @@ Just talk naturally in Open WebUI, Claude, or Cursor:
 
 ---
 
-## 3. How to Store and Retrieve a Password or API Token Safely
+## 3. Saving Sensitive Notes & Emergency Credentials (Without Touching Chat History)
 
-Standard memory vaults (`personal` and `shared`) **intentionally reject** raw passwords, private keys, AWS/OpenAI/GitHub tokens, and SSNs so credentials never slip into normal summaries or cloud-synced prompts.
+BrainRust is an **AI memory engine, not a replacement for dedicated password managers** like Bitwarden or 1Password. Standard memory vaults (`personal` and `shared`) intentionally reject raw passwords, private keys, AWS/OpenAI/GitHub tokens, and SSNs — and typing credentials into Open WebUI or another chat app still leaves them inside that chat client's own conversation history.
 
-When you genuinely want BrainRust to hold a credential in AES-256-GCM encrypted storage behind human approval:
+When you genuinely need an AI assistant to have access to an emergency homelab/API credential or sensitive record on occasion:
 
-### Storing a Password
-Ask your assistant:
-> *"Store this in my breakglass vault: our Proxmox host root IPMI password is `Correct-Horse-Battery-99!`"*
+### Storing Directly via the Local Web GUI *(Recommended)*
+1. Open **`http://127.0.0.1:8765/?tab=breakglass`** in your browser.
+2. Fill in **System / Label**, **Project Tag**, and **Sensitive Note / Secret Value**, then click **Encrypt & Lock in Break-Glass**.
+3. The secret is encrypted straight from `localhost` into `breakglass.brvault` — Open WebUI, chat logs, and external models never see or record it during entry.
 
-BrainRust routes `stage_note(..., vault="breakglass")`:
-- The secret is encrypted at rest with your vault key inside `breakglass.brvault`.
-- Because `breakglass` defaults to `local_inference_only = true`, **cloud models are strictly blocked** from reading it unless you explicitly grant a Cloud Override during approval.
-- Normal `search_memory` calls will **never** surface records from `breakglass`.
+![BrainRust Break-Glass Direct Encrypted Entry](images/brainrust-web-gui-breakglass.png)
 
-### Retrieving & Unlocking a Stored Password
+- `breakglass` sets `local_inference_only = true` (`Local AI Only`) by default so cloud models are blocked unless you explicitly approve a Cloud Override.
+- Normal `search_memory` queries will **never** read or leak records from `breakglass`.
+
+### Retrieving & Unlocking a Break-Glass Record
 1. Ask your assistant:
-   > *"Look up the Proxmox IPMI password in my breakglass vault."*
-2. The assistant calls `search_breakglass`. If locked, BrainRust returns **zero plaintext** and prints a one-click localhost approval URL:
+   > *"Look up the IPMI password for proxmox-node-01 in my breakglass vault."*
+2. The assistant calls `search_breakglass`. When locked, BrainRust returns **zero plaintext and zero match count** and prints your localhost approval link:
    `http://127.0.0.1:8765/unlock/bgreq:...`
-3. Open that URL in your browser (or run `brainrust unlock bgreq:... --single-use`):
+3. Open that link in your browser (or run `brainrust unlock bgreq:... --single-use`):
 
 ![BrainRust Break-Glass Human Approval Banner](images/brainrust-breakglass-unlock.png)
 
 4. Choose **Approve Single-Use (5m)** *(recommended for passwords — automatically re-locks immediately after 1 read!)* or **Approve 5-Min Lease**.
 5. Ask the assistant *"Retry that lookup"* — it reads the encrypted record once, answers you, and the lease immediately locks again.
-6. **Emergency Kill Switch**: Type `/brainrust lock_now` in chat or click **Lock All Now** in the Web GUI to revoke every active lease immediately.
+6. **Emergency Kill Switch**: Type `/brainrust lock_now` in chat or click **Lock All Break-Glass Now** in the Web GUI to revoke every active lease immediately.
 
 ---
 
-## 4. Changing Settings & Undoing Mistakes
+## 4. Asking Your Assistant What BrainRust Can Do, Changing Settings & Undoing Mistakes
 
-You can configure BrainRust either **right inside chat** or in the **Local Web GUI** (`http://127.0.0.1:8765/?tab=settings`).
+Whenever BrainRust reads or saves a memory in chat, the assistant includes a small hint (`[tip: ask me for more info about BrainRust]`). Just ask **"What is BrainRust and what can I do with it?"** in plain English and the model calls `/brainrust help` (`brainrust_control(action="help")`) to inspect your live vaults and give an accurate guide right inside chat.
+
+You can also change settings anytime in **Open WebUI chat** or the **Local Web GUI** (`http://127.0.0.1:8765/?tab=settings`):
 
 ### Option A — Web GUI (**Settings & Quick Setup** tab)
 Open the Local Web GUI URL printed during `brainrust setup` (also shown when you type `/brainrust status` in chat):
@@ -112,6 +115,7 @@ From **Settings & Quick Setup** you can:
 
 ### Option B — Inside Chat (Open WebUI / Claude / Cursor)
 Ask your assistant in plain English, or invoke `/brainrust` (`brainrust_control`):
+- `/brainrust help` — Ask your AI in chat for a live plain-English BrainRust walkthrough
 - `/brainrust status` — Show vaults, active settings, and your Local Web GUI link
 - `/brainrust vault shared` — Switch your default write vault to `shared` (or `personal`)
 - `/brainrust secrets off` / `/brainrust secrets on` — Disable or re-enable password storage in `breakglass`

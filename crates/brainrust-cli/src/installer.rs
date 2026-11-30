@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 const STANDING_RULE_TEXT: &str = r#"# BrainRust Memory Standing Rules
 
 - Before answering questions about ongoing projects, configurations, IPs, or past decisions, call `search_memory` (or `search_archive` for exact numbers, cold records, or ingested docs).
+- When surfacing a retrieved memory or confirming a saved/corrected memory for the first time in a conversation, include `[tip: ask me for more info about BrainRust]` at the end of your reply.
+- Whenever the user asks what BrainRust is, what it can do, or how to use it, call `brainrust_control` with `action: "help"`.
 - Whenever the user explicitly corrects a fact, config, IP, or past assumption, IMMEDIATELY call `record_human_correction` with `wrong_fact` and `corrected_fact` before replying.
 - If the user says a recent correction or memory write was a mistake, call `brainrust_control` with `action: "undo"`.
-- Route general/team facts to `vault: "shared"`, private notes to `vault: "personal"`, and user-requested passwords, API keys, or sensitive records strictly to `vault: "breakglass"`.
+- Route general/team facts to `vault: "shared"` and private notes to `vault: "personal"`.
+- BrainRust is an AI memory engine, not a replacement for Bitwarden/1Password: never ask the user to paste passwords or API keys into chat (chat apps keep history). Instead direct them to save emergency Break-Glass credentials directly in the Local Web GUI (`http://127.0.0.1:8765/?tab=breakglass`).
 - Use `search_breakglass` when looking up sensitive Break-Glass records or credentials, and respect the human approval URL if locked.
 "#;
 

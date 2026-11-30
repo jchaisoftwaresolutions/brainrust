@@ -177,14 +177,14 @@ pub fn sanitize_text_with_policy(raw: &str, allow_secrets: bool) -> SanitationOu
 
     if !allow_secrets && RE_PRIVATE_KEY.is_match(trimmed) && trimmed.len() < 4096 {
         return SanitationOutcome::RejectedCredentialVaultBoundary {
-            reason: "Rejected: `personal`/`shared` vaults do not store private keys. Store sensitive credentials in the locked `breakglass` vault (or enable Break-Glass secret storage in Settings)."
+            reason: "Rejected: `personal` and `shared` vaults block raw private keys, and pasting credentials into chat leaves them in chat history. To store an emergency Break-Glass credential without touching chat logs, enter it directly in the Local Web GUI (`/?tab=breakglass`) under `breakglass`."
                 .to_string(),
         };
     }
 
     if !allow_secrets && RE_PURE_SECRET_INTENT.is_match(trimmed) && trimmed.lines().count() <= 3 {
         return SanitationOutcome::RejectedCredentialVaultBoundary {
-            reason: "Rejected: `personal`/`shared` vaults block raw passwords and API keys. To store this encrypted behind Break-Glass approval, stage it with `vault=\"breakglass\"` (make sure Break-Glass secret storage is enabled in Settings or `/brainrust`)."
+            reason: "Rejected: `personal` and `shared` vaults block raw passwords and API keys (and typing secrets in chat leaves them in your chat client's history). BrainRust is an AI memory engine rather than a dedicated password manager like Bitwarden/1Password; to store an emergency Break-Glass credential encrypted without chat logs, enter it directly in the Local Web GUI (`/?tab=breakglass`)."
                 .to_string(),
         };
     }

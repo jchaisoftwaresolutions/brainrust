@@ -53,6 +53,7 @@
     <span id="active-vault-pill" class="pill">vault: —</span>
   </div>
   <div class="row">
+    <button id="guide-toggle-btn" onclick="toggleGuide()">Hide Quick Guide</button>
     <button class="danger" onclick="lockAllNow()">Lock All Break-Glass Now</button>
     <button onclick="refreshAll()">Refresh</button>
   </div>
@@ -80,17 +81,44 @@
   </div>
 
   <div id="app-body" class="hidden">
+    <div id="quick-guide" class="card" style="border-color:rgba(88,166,255,0.45); background:linear-gradient(180deg, rgba(88,166,255,0.08), rgba(22,27,34,0.95));">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 style="margin:0">What is BrainRust? <span style="color:var(--muted); font-weight:400; font-size:0.88rem">(30-second guide for first-time or busy users)</span></h2>
+        <button onclick="toggleGuide()">Hide Guide</button>
+      </div>
+      <div class="grid">
+        <div>
+          <strong style="color:var(--accent)">1. Automatic AI Notebook</strong>
+          <p style="color:var(--muted); font-size:0.85rem; margin:6px 0 0;">
+            Every `.brvault` file is AES-256-GCM encrypted locally. Your assistant searches memory before guessing, saves key decisions, and pins your corrections permanently above stale notes.
+          </p>
+        </div>
+        <div>
+          <strong style="color:var(--accent)">2. Three Ready-to-Use Vaults</strong>
+          <p style="color:var(--muted); font-size:0.85rem; margin:6px 0 0;">
+            <code>personal</code> = private default notes; <code>shared</code> = team/infra docs (searched automatically); <code>breakglass</code> = locked vault invisible to normal search until you click Approve.
+          </p>
+        </div>
+        <div>
+          <strong style="color:var(--accent)">3. Safe Secrets &amp; Instant Undo</strong>
+          <p style="color:var(--muted); font-size:0.85rem; margin:6px 0 0;">
+            Save emergency credentials directly inside the <strong>Break-Glass Vault</strong> tab so they never touch Open WebUI or chat logs. Undo any AI mistake anytime in <strong>History &amp; Undo</strong>.
+          </p>
+        </div>
+      </div>
+    </div>
+
     <div class="tabs">
-      <button class="tab active" onclick="showTab('vaults', this)">Vaults &amp; Egress</button>
+      <button class="tab active" onclick="showTab('vaults', this)">Vaults &amp; AI Access</button>
       <button class="tab" onclick="showTab('breakglass', this)">Break-Glass Vault</button>
-      <button class="tab" onclick="showTab('search', this)">Search &amp; Stage</button>
+      <button class="tab" onclick="showTab('search', this)">Search &amp; Add Notes</button>
       <button class="tab" onclick="showTab('history', this)">History &amp; Undo</button>
       <button class="tab" onclick="showTab('audit', this)">Audit Log</button>
       <button class="tab" onclick="showTab('settings', this)">Settings &amp; Quick Setup</button>
     </div>
 
     <section id="tab-vaults" class="card">
-      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
         <h2 style="margin:0">Encrypted Vaults</h2>
         <div class="row">
           <input id="new-vault-name" placeholder="new_vault_name" />
@@ -103,35 +131,71 @@
           <button class="primary" onclick="createVault()">Create Vault</button>
         </div>
       </div>
+      <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+        <strong>AI Access:</strong> <code>Local AI Only</code> blocks cloud LLMs from reading that vault. <strong>Hot</strong> = active working memory; <strong>Cold</strong> = permanent archive/manuals; <strong>Overrides</strong> = your human corrections; <strong>Tombstoned</strong> = deleted notes you can restore in <em>History &amp; Undo</em>.
+      </p>
       <table>
-        <thead><tr><th>Vault</th><th>Kind</th><th>Egress Lock</th><th>Hot</th><th>Cold</th><th>Tombstoned</th><th>Overrides</th><th>Files</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Vault</th><th>Kind</th><th>AI Access</th><th>Hot</th><th>Cold</th><th>Tombstoned</th><th>Overrides</th><th>Files</th><th>Actions</th></tr></thead>
         <tbody id="vaults-tbody"></tbody>
       </table>
     </section>
 
-    <section id="tab-breakglass" class="card hidden">
-      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-        <h2 style="margin:0">Break-Glass Requests &amp; Active Leases</h2>
-        <div class="row">
-          <button class="primary" onclick="approveDirectLease(300, false)">Mint 5m Lease</button>
-          <button class="danger" onclick="lockAllNow()">Lock All Now</button>
+    <section id="tab-breakglass" class="hidden">
+      <div class="card" style="border-color:rgba(210,153,34,0.45)">
+        <h2 style="margin:0 0 6px;">Save Sensitive Note or Emergency Credential Directly <span style="color:var(--muted); font-weight:400; font-size:0.86rem">(Never Touches Chat History)</span></h2>
+        <p style="color:var(--muted); font-size:0.85rem; margin:0 0 12px;">
+          BrainRust is an AI memory engine, not a full password manager like Bitwarden or 1Password. Entering an emergency homelab/API credential or sensitive record here encrypts it straight from your localhost browser into <code>breakglass.brvault</code> without Open WebUI or any chat app ever logging it.
+        </p>
+        <div class="grid">
+          <div>
+            <label style="display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px;">System / Label</label>
+            <input id="bg-direct-label" placeholder="e.g. proxmox-node-01 IPMI admin" style="width:100%" />
+          </div>
+          <div>
+            <label style="display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px;">Project Tag</label>
+            <input id="bg-direct-project" value="credentials" placeholder="credentials" style="width:100%" />
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <label style="display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px;">Sensitive Note / Secret Value</label>
+          <div class="row">
+            <input id="bg-direct-secret" type="password" placeholder="Username, token, recovery note, or password..." style="flex:1; min-width:260px" />
+            <label style="font-size:0.84rem"><input type="checkbox" id="bg-direct-reveal" onchange="toggleBgSecret()" /> Show</label>
+            <button class="ok" onclick="saveBreakglassDirect()">Encrypt &amp; Lock in Break-Glass</button>
+          </div>
         </div>
       </div>
-      <h3>Pending &amp; Recent Requests</h3>
-      <table>
-        <thead><tr><th>Req ID</th><th>Query</th><th>Caller</th><th>Hits</th><th>Status</th><th>Action</th></tr></thead>
-        <tbody id="bg-reqs-tbody"></tbody>
-      </table>
-      <h3 style="margin-top:16px">Leases</h3>
-      <table>
-        <thead><tr><th>Lease ID</th><th>Single-Use</th><th>Cloud Override</th><th>Consumed</th><th>Revoked</th><th>Approved By</th></tr></thead>
-        <tbody id="bg-leases-tbody"></tbody>
-      </table>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0">Break-Glass Requests &amp; Active Leases</h2>
+          <div class="row">
+            <button class="primary" onclick="approveDirectLease(300, false)">Mint 5m Lease</button>
+            <button class="danger" onclick="lockAllNow()">Lock All Now</button>
+          </div>
+        </div>
+        <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+          <code>breakglass</code> is invisible to normal AI search and blocks cloud models by default. When an assistant calls <code>search_breakglass</code>, nothing decrypts until you approve a single-use or 5-minute lease below.
+        </p>
+        <h3>Pending &amp; Recent Requests</h3>
+        <table>
+          <thead><tr><th>Req ID</th><th>Query</th><th>Caller</th><th>Hits</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody id="bg-reqs-tbody"></tbody>
+        </table>
+        <h3 style="margin-top:16px">Leases</h3>
+        <table>
+          <thead><tr><th>Lease ID</th><th>Single-Use</th><th>Cloud Override</th><th>Consumed</th><th>Revoked</th><th>Approved By</th></tr></thead>
+          <tbody id="bg-leases-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <section id="tab-search" class="hidden">
       <div class="card">
         <h2>Search &amp; Manage Chunks</h2>
+        <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
+          Inspect exactly what BrainRust stored, promote important notes to pinned Tier A, move reference notes to Cold Archive, or hide stale notes cleanly.
+        </p>
         <div class="row">
           <input id="search-query" placeholder="Search encrypted memory..." style="flex:1; min-width:240px" />
           <select id="search-vault"></select>
@@ -160,7 +224,7 @@
             <select id="corr-vault"></select>
             <input id="corr-project" value="default" placeholder="project" style="width:130px" />
           </div>
-          <input id="corr-wrong" placeholder="Wrong claim (e.g. 10.10.40.12)" style="width:100%; margin-bottom:8px" />
+          <input id="corr-wrong" placeholder="Wrong claim (e.g. 192.168.1.40)" style="width:100%; margin-bottom:8px" />
           <input id="corr-right" placeholder="Corrected ground truth" style="width:100%; margin-bottom:8px" />
           <button class="warn" onclick="recordCorrection()">Apply Override</button>
         </div>
@@ -168,13 +232,16 @@
     </section>
 
     <section id="tab-history" class="card hidden">
-      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
         <h2 style="margin:0">Mutation Ledger &amp; Lossless Undo</h2>
         <div class="row">
           <select id="history-vault" onchange="loadHistory()"></select>
           <button class="warn" onclick="undoMutation('last')">Undo Last Active</button>
         </div>
       </div>
+      <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+        Every memory write, human correction, archive, and deletion is logged here. Click <strong>Undo</strong> to restore the exact state before any mistaken edit.
+      </p>
       <table>
         <thead><tr><th>Tx ID</th><th>Action</th><th>Status</th><th>Timestamp</th><th>Summary</th><th>Action</th></tr></thead>
         <tbody id="history-tbody"></tbody>
@@ -182,10 +249,13 @@
     </section>
 
     <section id="tab-audit" class="card hidden">
-      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
         <h2 style="margin:0">Immutable Audit Trail</h2>
         <select id="audit-vault" onchange="loadAudit()"></select>
       </div>
+      <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+        Read-only log showing which agent, user, and locality accessed or modified each vault, including any blocked cloud-egress attempts.
+      </p>
       <table>
         <thead><tr><th>ID</th><th>Timestamp</th><th>Agent</th><th>User</th><th>Locality</th><th>Action</th><th>Details</th></tr></thead>
         <tbody id="audit-tbody"></tbody>
@@ -352,6 +422,50 @@ async function refreshAll() {
   }
 }
 
+function applyGuideVisibility() {
+  const hidden = localStorage.getItem('brainrust_hide_guide') === '1';
+  const box = document.getElementById('quick-guide');
+  const btn = document.getElementById('guide-toggle-btn');
+  if (box) box.classList.toggle('hidden', hidden);
+  if (btn) btn.textContent = hidden ? 'Show Quick Guide' : 'Hide Quick Guide';
+}
+
+function toggleGuide() {
+  const currentlyHidden = localStorage.getItem('brainrust_hide_guide') === '1';
+  localStorage.setItem('brainrust_hide_guide', currentlyHidden ? '0' : '1');
+  applyGuideVisibility();
+}
+
+function toggleBgSecret() {
+  const el = document.getElementById('bg-direct-secret');
+  const cb = document.getElementById('bg-direct-reveal');
+  if (el && cb) el.type = cb.checked ? 'text' : 'password';
+}
+
+async function saveBreakglassDirect() {
+  const label = document.getElementById('bg-direct-label').value.trim();
+  const project = document.getElementById('bg-direct-project').value.trim() || 'credentials';
+  const secret = document.getElementById('bg-direct-secret').value.trim();
+  if (!secret) {
+    toast('Enter a sensitive note or secret first');
+    return;
+  }
+  const content = label ? `${label}: ${secret}` : secret;
+  await api('/api/v1/stage', 'POST', {
+    vault: 'breakglass',
+    project,
+    trust_tier: 'user_stated',
+    temperature: 'hot',
+    content
+  });
+  document.getElementById('bg-direct-label').value = '';
+  document.getElementById('bg-direct-secret').value = '';
+  document.getElementById('bg-direct-reveal').checked = false;
+  toggleBgSecret();
+  toast('Encrypted directly into breakglass vault (bypassed chat history)');
+  await refreshAll();
+}
+
 function renderVaults() {
   const tb = document.getElementById('vaults-tbody');
   tb.innerHTML = '';
@@ -361,7 +475,7 @@ function renderVaults() {
     tr.innerHTML = `
       <td><code>${v.vault_name}</code> ${isAct ? '<span class="pill ok">active</span>' : ''}</td>
       <td>${v.vault_kind}</td>
-      <td><span class="pill ${v.local_inference_only ? 'warn' : ''}">${v.local_inference_only ? 'local_only' : 'open'}</span></td>
+      <td><span class="pill ${v.local_inference_only ? 'warn' : 'ok'}">${v.local_inference_only ? 'Local AI Only' : 'Local + Cloud AI'}</span></td>
       <td>${v.active_hot_chunks}</td>
       <td>${v.active_cold_chunks}</td>
       <td>${v.tombstoned_chunks}</td>
@@ -369,7 +483,7 @@ function renderVaults() {
       <td>${v.manifest_files}</td>
       <td class="row">
         <button onclick="setActiveVault('${v.vault_name}')">Set Active</button>
-        <button onclick="toggleEgress('${v.vault_name}', ${!v.local_inference_only})">${v.local_inference_only ? 'Allow Cloud' : 'Lock Local'}</button>
+        <button onclick="toggleEgress('${v.vault_name}', ${!v.local_inference_only})">${v.local_inference_only ? 'Allow Cloud AI' : 'Restrict to Local AI'}</button>
       </td>`;
     tb.appendChild(tr);
   });
@@ -644,6 +758,7 @@ function copyMcpUrl() {
 }
 
 refreshAll();
+applyGuideVisibility();
 </script>
 </body>
 </html>
