@@ -1,0 +1,1021 @@
+use crate::state::McpState;
+use brainrust_core::{
+    evaluate_with_reranker_fallback, sanitize_vault_name, BrainRustConfig, CallerContext,
+    ChunkContext, SearchResponse, Temperature, TrustTier, VaultError, VaultKind,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+pub const SERVER_INSTRUCTIONS: &str = "\
+BrainRust persistent encrypted local memory is active with three standard vaults: \
+`personal` (private notes & preferences), `shared` (team/public docs & architecture), and `breakglass` (locked human-approved secrets, passwords, API keys, and sensitive records). \
+Before answering questions about ongoing projects, infrastructure, past decisions, or files, call `search_memory` \
+(when `vault` is omitted, it searches both the active vault and `shared`; call `search_archive` for cold records/manuals). \
+Whenever the user explicitly corrects a past fact, config, IP, or assumption, IMMEDIATELY call `record_human_correction` \
+with the wrong claim and the user's correction before replying. \
+If the user says a recent correction or memory change was a mistake, call `brainrust_control` with `action: \"undo\"`. \
+Use `stage_note` to store memories: route general/team facts to `vault: \"shared\"`, private preferences to `vault: \"personal\"`, \
+and whenever the user explicitly asks to store a password, PIN, API token, or private credential, ALWAYS stage it with `vault: \"breakglass\"` (never in `personal` or `shared`), \
+and use `search_breakglass` to retrieve stored credentials behind human unlock approval. \
+Use `verify_claim` to check high-stakes facts against stored evidence, and use `/brainrust` or `brainrust_control` for vault status, active vault switching, Break-Glass secret settings, history, undo, pinning, archiving, tombstoning, and egress locks.";
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcReq {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResp {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcErr>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcErr {
+    code: i64,
+    message: String,
+}
+
+impl JsonRpcResp {
+    fn ok(id: Value, result: Value) -> Value {
+        serde_json::to_value(Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        })
+        .unwrap()
+    }
+
+    fn err(id: Value, code: i64, message: impl Into<String>) -> Value {
+        serde_json::to_value(Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcErr {
+                code,
+                message: message.into(),
+            }),
+        })
+        .unwrap()
+    }
+}
+
+/// Output of processing a JSON-RPC payload (single message or batch).
+pub struct HandleOutcome {
+    pub body: Option<Value>,
+    pub new_session_id: Option<String>,
+}
+
+pub async fn handle_jsonrpc_payload(
+    state: &McpState,
+    caller: &CallerContext,
+    payload: Value,
+    existing_session_id: Option<&str>,
+) -> HandleOutcome {
+    match payload {
+        Value::Array(items) => {
+            let mut responses = Vec::new();
+            let mut minted_sid = None;
+            for item in items {
+                let single = handle_single(state, caller, item, existing_session_id).await;
+                if single.new_session_id.is_some() {
+                    minted_sid = single.new_session_id;
+                }
+                if let Some(resp) = single.body {
+                    responses.push(resp);
+                }
+            }
+            HandleOutcome {
+                body: if responses.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(responses))
+                },
+                new_session_id: minted_sid,
+            }
+        }
+        other => handle_single(state, caller, other, existing_session_id).await,
+    }
+}
+
+async fn handle_single(
+    state: &McpState,
+    caller: &CallerContext,
+    val: Value,
+    existing_session_id: Option<&str>,
+) -> HandleOutcome {
+    let req: JsonRpcReq = match serde_json::from_value(val) {
+        Ok(r) => r,
+        Err(err) => {
+            return HandleOutcome {
+                body: Some(JsonRpcResp::err(Value::Null, -32600, format!("Invalid JSON-RPC request: {err}"))),
+                new_session_id: None,
+            };
+        }
+    };
+
+    // Notifications carry no `id`
+    let Some(id) = req.id else {
+        return HandleOutcome {
+            body: None,
+            new_session_id: None,
+        };
+    };
+
+    let mut new_session_id = None;
+    let body = match req.method.as_str() {
+        "initialize" => {
+            let requested = req
+                .params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2026-07-28");
+            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                "2026-07-28"
+            };
+            if existing_session_id.is_none() {
+                let sid = uuid::Uuid::new_v4().to_string();
+                state.register_session(sid.clone()).await;
+                new_session_id = Some(sid);
+            }
+            JsonRpcResp::ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "brainrust",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": SERVER_INSTRUCTIONS
+                }),
+            )
+        }
+        "ping" => JsonRpcResp::ok(id, json!({})),
+        "tools/list" => JsonRpcResp::ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tool_call(state, caller, id, req.params).await,
+        "prompts/list" => JsonRpcResp::ok(
+            id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "brainrust",
+                        "description": "BrainRust memory control card and inline commands (/brainrust)",
+                        "arguments": [
+                            {
+                                "name": "command",
+                                "description": "Optional inline command: status | vaults | history | undo [id] | pin <id> | archive <id> | forget <id> | egress local|open | lock_now",
+                                "required": false
+                            }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        "prompts/get" => handle_prompt_get(state, caller, id, req.params).await,
+        other => JsonRpcResp::err(id, -32601, format!("Method not found: {other}")),
+    };
+
+    HandleOutcome {
+        body: Some(body),
+        new_session_id,
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "search_memory",
+            "description": "Search BrainRust encrypted hot working memory using hybrid vector + BM25 + cross-encoder reranking. Returns active human overrides first, followed by chronological verified chunks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Natural language query, exact hostname, error code, or identifier." },
+                    "project": { "type": "string", "description": "Optional project scope filter." },
+                    "vault": { "type": "string", "description": "Vault name (`personal`, `shared`, custom name, or `'all'`). When omitted, searches both the active vault and `shared`." },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "search_archive",
+            "description": "Deep lookup across permanent Cold Archive records and ingested Read-Only Reference Vaults (exact figures, resolved tickets, manuals, codebases).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Exact query, invoice/case reference, symbol, or topic." },
+                    "project": { "type": "string", "description": "Optional project/corpus filter." },
+                    "vault": { "type": "string", "description": "Vault name or 'all' (defaults to 'all')." },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "stage_note",
+            "description": "Sanitize, timestamp-stamp, chunk, and store a verified decision, configuration, preference, or secret into encrypted BrainRust memory. Route public/team notes to `vault: \"shared\"`, private notes to `vault: \"personal\"`, and user-requested passwords/API keys strictly to `vault: \"breakglass\"`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Verbatim decision, command, troubleshooting result, preference, or (for vault='breakglass') credential to encrypt and store." },
+                    "project": { "type": "string", "description": "Project scope (defaults to 'default')." },
+                    "trust_tier": { "type": "string", "enum": ["user_stated", "tool_verified", "agent_inferred"], "default": "user_stated" },
+                    "temperature": { "type": "string", "enum": ["hot", "cold"], "default": "hot" },
+                    "evidence": { "type": "string", "description": "Optional supporting evidence or tool output used for local certainty gating." },
+                    "vault": { "type": "string", "description": "Target vault name (`personal`, `shared`, `breakglass`, or custom vault; defaults to active vault)." }
+                },
+                "required": ["content"]
+            }
+        },
+        {
+            "name": "record_human_correction",
+            "description": "Record an immutable human override whenever the user corrects a fact, config, IP, or past assumption, tombstoning stale conflicting chunks (reversible via undo).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wrong_fact": { "type": "string", "description": "The obsolete or incorrect claim being superseded." },
+                    "corrected_fact": { "type": "string", "description": "The user's explicit corrected ground truth." },
+                    "project": { "type": "string", "description": "Project scope (defaults to 'default')." },
+                    "vault": { "type": "string", "description": "Target vault name (defaults to active vault)." }
+                },
+                "required": ["wrong_fact", "corrected_fact"]
+            }
+        },
+        {
+            "name": "verify_claim",
+            "description": "Check whether a claim is directly supported by stored vault evidence using local token certainty (when configured) or reranker evidence matching. Returns VERIFIED, UNCERTAIN, or UNSUPPORTED.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "claim": { "type": "string", "description": "Statement, number, config, or answer to verify against stored evidence." },
+                    "project": { "type": "string", "description": "Optional project scope filter when searching vault evidence." },
+                    "vault": { "type": "string", "description": "Vault name or 'all' (defaults to active vault)." },
+                    "evidence": { "type": "string", "description": "Optional explicit evidence text to check against instead of searching the vault." }
+                },
+                "required": ["claim"]
+            }
+        },
+        {
+            "name": "search_breakglass",
+            "description": "Search the locked sensitive Break-Glass Vault (`breakglass`). Locked by default: returns a secure localhost unlock URL and CLI command for explicit human approval before releasing decrypted records.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Sensitive case, legal, patient, or exact financial lookup query." },
+                    "project": { "type": "string", "description": "Optional project scope filter." },
+                    "vault": { "type": "string", "description": "Break-glass vault name (defaults to 'breakglass').", "default": "breakglass" },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "brainrust_control",
+            "description": "Power-user control card & vault/config operations (equivalent to /brainrust): inspect status & Web GUI URL, switch active default vault, toggle Break-Glass secret storage, view mutation history, undo mistaken corrections/writes, pin/archive/forget chunks, toggle egress lock, or revoke break-glass leases (`lock_now`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "vaults", "history", "undo", "pin", "archive", "forget", "set_egress", "set_active_vault", "set_breakglass_secrets", "lock_now"], "default": "status" },
+                    "target_id": { "type": "string", "description": "Chunk ID (mem:xxxx) for pin/archive/forget, or transaction/override ID (tx:xxxx, ovr:xxxx, or 'last') for undo." },
+                    "vault": { "type": "string", "description": "Target vault name (defaults to active vault)." },
+                    "value": { "type": "string", "description": "For set_egress: 'local' or 'open'. For set_active_vault: vault name (e.g. 'personal' or 'shared'). For set_breakglass_secrets: 'on'/'true' or 'off'/'false'." }
+                }
+            }
+        }
+    ])
+}
+
+struct ToolOutcome {
+    text: String,
+    meta: Option<Value>,
+}
+
+impl ToolOutcome {
+    fn text(text: String) -> Self {
+        Self { text, meta: None }
+    }
+}
+
+async fn handle_tool_call(
+    state: &McpState,
+    caller: &CallerContext,
+    id: Value,
+    params: Value,
+) -> Value {
+    let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+        return JsonRpcResp::err(id, -32602, "Missing tool name");
+    };
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let res: anyhow::Result<ToolOutcome> = match name {
+        "search_memory" => exec_search(state, caller, &args, false).await.map(ToolOutcome::text),
+        "search_archive" => exec_search(state, caller, &args, true).await.map(ToolOutcome::text),
+        "search_breakglass" => exec_breakglass_search(state, caller, &args).await,
+        "stage_note" => exec_stage(state, caller, &args).await.map(ToolOutcome::text),
+        "record_human_correction" => exec_correction(state, caller, &args).await.map(ToolOutcome::text),
+        "verify_claim" => exec_verify(state, caller, &args).await.map(ToolOutcome::text),
+        "brainrust_control" => exec_control(state, caller, &args).await.map(ToolOutcome::text),
+        unknown => Err(anyhow::anyhow!("Unknown tool: {unknown}")),
+    };
+
+    match res {
+        Ok(outcome) => {
+            let mut payload = json!({
+                "content": [{ "type": "text", "text": outcome.text }],
+                "isError": false
+            });
+            if let Some(meta) = outcome.meta {
+                payload.as_object_mut().unwrap().insert("_meta".to_string(), meta);
+            }
+            JsonRpcResp::ok(id, payload)
+        }
+        Err(err) => JsonRpcResp::ok(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": format!("Error: {err}") }],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+async fn exec_search(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+    include_cold: bool,
+) -> anyhow::Result<String> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'query'"))?;
+    let project = args.get("project").and_then(|v| v.as_str());
+    let top_k = args
+        .get("top_k")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(if include_cold { 10 } else { 8 });
+
+    let explicit_vault = args.get("vault").and_then(|v| v.as_str());
+    let mut responses = Vec::new();
+    let mut blocked_notes = Vec::new();
+
+    if explicit_vault.map(|v| v.eq_ignore_ascii_case("all")).unwrap_or(include_cold) {
+        let stats = state.list_all_vault_stats().await?;
+        for vs in stats {
+            if vs.vault_kind == VaultKind::BreakGlass && !include_cold {
+                continue;
+            }
+            let v_arc = state.get_or_open_vault(&vs.vault_name).await?;
+            let mut guard = v_arc.lock().await;
+            match guard
+                .search(query, project, include_cold, top_k, caller, &state.models)
+                .await
+            {
+                Ok(r) => responses.push(r),
+                Err(e) => {
+                    if let Some(VaultError::BreakGlassLocked {
+                        vault,
+                        matching_hits,
+                        ..
+                    }) = e.downcast_ref::<VaultError>()
+                    {
+                        if *matching_hits > 0 {
+                            blocked_notes.push(format!(
+                                "Break-Glass vault '{vault}' has {matching_hits} locked match(es); call `search_breakglass` to request human unlock."
+                            ));
+                        }
+                    } else if e.downcast_ref::<VaultError>().is_some() {
+                        blocked_notes.push(e.to_string());
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    } else if let Some(vault_arg) = explicit_vault {
+        let v_arc = state.get_or_open_vault(vault_arg).await?;
+        let mut guard = v_arc.lock().await;
+        let r = guard
+            .search(query, project, include_cold, top_k, caller, &state.models)
+            .await?;
+        responses.push(r);
+    } else {
+        // Default hot search: search active vault + `shared` (when `shared` exists and differs).
+        let active = state.active_vault_name().await;
+        let mut targets = vec![active.clone()];
+        if !active.eq_ignore_ascii_case("shared")
+            && BrainRustConfig::vault_path(&state.data_dir, "shared")
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        {
+            targets.push("shared".to_string());
+        }
+        for target_vault in targets {
+            let v_arc = state.get_or_open_vault(&target_vault).await?;
+            let mut guard = v_arc.lock().await;
+            match guard
+                .search(query, project, include_cold, top_k, caller, &state.models)
+                .await
+            {
+                Ok(r) => responses.push(r),
+                Err(e) => {
+                    if let Some(VaultError::BreakGlassLocked {
+                        vault,
+                        matching_hits,
+                        ..
+                    }) = e.downcast_ref::<VaultError>()
+                    {
+                        blocked_notes.push(format!(
+                            "Break-Glass vault '{vault}' is locked ({matching_hits} match(es)); call `search_breakglass`."
+                        ));
+                    } else if e.downcast_ref::<VaultError>().is_some() {
+                        blocked_notes.push(e.to_string());
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(format_search_markdown(&responses, &blocked_notes))
+}
+
+async fn exec_breakglass_search(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+) -> anyhow::Result<ToolOutcome> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'query'"))?;
+    let project = args.get("project").and_then(|v| v.as_str());
+    let vault_name = args
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .unwrap_or("breakglass");
+    let top_k = args
+        .get("top_k")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(6);
+
+    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let mut guard = v_arc.lock().await;
+    match guard
+        .search(query, project, true, top_k, caller, &state.models)
+        .await
+    {
+        Ok(resp) => Ok(ToolOutcome::text(format_search_markdown(&[resp], &[]))),
+        Err(err) => {
+            if let Some(VaultError::BreakGlassLocked {
+                vault,
+                req_id,
+                matching_hits,
+            }) = err.downcast_ref::<VaultError>()
+            {
+                let port = state.http_port().await;
+                let unlock_url = format!("http://127.0.0.1:{port}/unlock/{req_id}");
+                let text = format!(
+                    "🔒 Break-Glass Vault '{vault}' is LOCKED ({matching_hits} matching record(s) found; contents withheld).\n\n\
+                     Action required by human user:\n\
+                     - Open in browser to approve a temporary lease: {unlock_url}\n\
+                     - Or run in terminal: brainrust unlock {req_id}\n\n\
+                     Once approved, re-run search_breakglass."
+                );
+                let meta = json!({
+                    "elicitation": {
+                        "mode": "url",
+                        "requestId": req_id,
+                        "url": unlock_url,
+                        "message": format!("Approve temporary Break-Glass access to vault '{vault}' ({matching_hits} matching record(s))")
+                    }
+                });
+                Ok(ToolOutcome {
+                    text,
+                    meta: Some(meta),
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn format_search_markdown(responses: &[SearchResponse], blocked_notes: &[String]) -> String {
+    let mut out = String::new();
+    let mut total_overrides = 0usize;
+    let mut total_chunks = 0usize;
+
+    for r in responses {
+        if !r.overrides.is_empty() {
+            out.push_str(&format!("### Verified Human Overrides (vault: `{}`)\n", r.vault));
+            for ov in &r.overrides {
+                total_overrides += 1;
+                out.push_str(&format!(
+                    "- **[{} | project:`{}`]** {} _(supersedes: {})_\n",
+                    ov.override_id, ov.project_id, ov.corrected_fact, ov.wrong_claim
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    for r in responses {
+        if !r.chunks.is_empty() {
+            out.push_str(&format!("### Retrieved Memory (vault: `{}`, oldest-to-newest)\n", r.vault));
+            for c in &r.chunks {
+                total_chunks += 1;
+                let source_tag = match (&c.source_file, &c.source_span) {
+                    (Some(f), Some(sp)) => format!(" | {f}:{sp}"),
+                    (Some(f), None) => format!(" | {f}"),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "- `[{} | {} | {} | {}{}]`\n  {}\n",
+                    c.chunk_id,
+                    c.created_at,
+                    c.agent_id,
+                    c.trust_tier.as_str(),
+                    source_tag,
+                    c.verbatim_text
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    if total_overrides == 0 && total_chunks == 0 {
+        out.push_str("No matching memories found.\n");
+    }
+    if !blocked_notes.is_empty() {
+        out.push_str("### Egress Notices\n");
+        for note in blocked_notes {
+            out.push_str(&format!("- {note}\n"));
+        }
+    }
+    out
+}
+
+async fn exec_stage(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'content'"))?;
+    let project = args
+        .get("project")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let tier = args
+        .get("trust_tier")
+        .and_then(|v| v.as_str())
+        .map(TrustTier::from_input)
+        .unwrap_or(TrustTier::TierA);
+    let temp = args
+        .get("temperature")
+        .and_then(|v| v.as_str())
+        .map(Temperature::from_str_lossy)
+        .unwrap_or(Temperature::Hot);
+    let evidence = args.get("evidence").and_then(|v| v.as_str());
+    let default_vault = state.active_vault_name().await;
+    let vault_name = args
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&default_vault);
+
+    let ctx = ChunkContext {
+        project_id: project.to_string(),
+        user_id: caller.user_id.clone(),
+        agent_id: caller.agent_id.clone(),
+        trust_tier: tier,
+        temperature: temp,
+        timestamp_utc: Utc::now(),
+        ..Default::default()
+    };
+
+    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let mut guard = v_arc.lock().await;
+    let outcome = guard
+        .stage_note_verified(
+            content,
+            &ctx,
+            evidence,
+            state.verifier.as_deref(),
+            caller,
+            &state.models,
+        )
+        .await?;
+
+    let tx_str = outcome.tx_id.as_deref().unwrap_or("none");
+    let ver_note = outcome
+        .verification
+        .as_ref()
+        .map(|v| format!("\nVerification: {}", v.plain_summary))
+        .unwrap_or_default();
+
+    Ok(format!(
+        "Staged {} chunk(s) into vault `{}` (tx `{}`, project `{}`, tier `{}`, temp `{}`): {}{}",
+        outcome.chunk_ids.len(),
+        vault_name,
+        tx_str,
+        project,
+        outcome.effective_tier.as_str(),
+        outcome.effective_temperature.as_str(),
+        outcome.chunk_ids.join(", "),
+        ver_note
+    ))
+}
+
+async fn exec_correction(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let wrong_fact = args
+        .get("wrong_fact")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'wrong_fact'"))?;
+    let corrected_fact = args
+        .get("corrected_fact")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'corrected_fact'"))?;
+    let project = args
+        .get("project")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let default_vault = state.active_vault_name().await;
+    let vault_name = args
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&default_vault);
+
+    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let mut guard = v_arc.lock().await;
+    let corr = guard
+        .record_human_correction(wrong_fact, corrected_fact, project, caller, &state.models)
+        .await?;
+
+    Ok(format!(
+        "Recorded human override `{}` (tx `{}`) in vault `{}` (project `{}`). Tombstoned {} conflicting chunk(s). (To revert if mistaken: `/brainrust undo {}`)",
+        corr.override_id,
+        corr.tx_id,
+        vault_name,
+        project,
+        corr.tombstoned_chunk_ids.len(),
+        corr.tx_id
+    ))
+}
+
+async fn exec_verify(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let claim = args
+        .get("claim")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing required argument 'claim'"))?;
+    let project = args.get("project").and_then(|v| v.as_str());
+    let explicit_evidence = args.get("evidence").and_then(|v| v.as_str());
+    let default_vault = state.active_vault_name().await;
+    let vault_arg = args
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&default_vault);
+
+    let mut evidence_chunks = Vec::new();
+    let mut cited_lines = Vec::new();
+
+    if let Some(ev) = explicit_evidence {
+        evidence_chunks.push(ev.to_string());
+    } else {
+        let vault_names = if vault_arg.eq_ignore_ascii_case("all") {
+            state
+                .list_all_vault_stats()
+                .await?
+                .into_iter()
+                .map(|s| s.vault_name)
+                .collect()
+        } else {
+            vec![vault_arg.to_string()]
+        };
+
+        for vname in vault_names {
+            let v_arc = state.get_or_open_vault(&vname).await?;
+            let mut guard = v_arc.lock().await;
+            if let Ok(res) = guard
+                .search(claim, project, true, 5, caller, &state.models)
+                .await
+            {
+                for ov in &res.overrides {
+                    let line = format!("Override [{}]: {}", ov.override_id, ov.corrected_fact);
+                    evidence_chunks.push(line.clone());
+                    cited_lines.push(format!("- `{}`: {}", ov.override_id, ov.corrected_fact));
+                }
+                for ch in &res.chunks {
+                    evidence_chunks.push(ch.verbatim_text.clone());
+                    cited_lines.push(format!("- `[{} | {}]` {}", ch.chunk_id, ch.created_at, ch.verbatim_text));
+                }
+            }
+        }
+    }
+
+    let report = if let Some(verifier) = &state.verifier {
+        let joined_ev = if evidence_chunks.is_empty() {
+            "(no supporting vault evidence found)".to_string()
+        } else {
+            evidence_chunks.join("\n---\n")
+        };
+        match verifier.verify_claim(claim, &joined_ev).await {
+            Ok(r) => r,
+            Err(_) => evaluate_with_reranker_fallback(claim, &evidence_chunks, &state.models).await?,
+        }
+    } else {
+        evaluate_with_reranker_fallback(claim, &evidence_chunks, &state.models).await?
+    };
+
+    let mut out = format!(
+        "### Claim Verification: **{}**\n{}\n",
+        report.verdict.as_label(),
+        report.plain_summary
+    );
+    if !cited_lines.is_empty() {
+        out.push_str("\n**Evidence Checked:**\n");
+        for line in cited_lines.iter().take(6) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+async fn exec_control(
+    state: &McpState,
+    caller: &CallerContext,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("status");
+    let default_vault = state.active_vault_name().await;
+    let vault_name = args
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&default_vault);
+
+    match action {
+        "status" | "vaults" => render_control_card(state, caller).await,
+        "history" => {
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let guard = v_arc.lock().await;
+            let entries = guard.list_mutations(12)?;
+            if entries.is_empty() {
+                return Ok(format!("No recorded mutations yet in vault `{vault_name}`."));
+            }
+            let mut out = format!(
+                "### Mutation History (vault: `{vault_name}`)\n\
+                 | Tx ID | Action | Status | When | Summary |\n\
+                 |---|---|---|---|---|\n"
+            );
+            for m in entries {
+                let status = if m.undone { "undone" } else { "active" };
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | {} | {} |\n",
+                    m.tx_id, m.action, status, m.created_at, m.summary
+                ));
+            }
+            out.push_str("\nUse `/brainrust undo` or `brainrust_control(action=\"undo\", target_id=\"tx:...\")` to revert.");
+            Ok(out)
+        }
+        "undo" => {
+            let target = args.get("target_id").and_then(|v| v.as_str());
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let mut guard = v_arc.lock().await;
+            let res = guard.undo_mutation(target, caller)?;
+            Ok(format!(
+                "Reverted `{}` (`{}`) in vault `{}`: deactivated {} override(s), revived {} tombstoned chunk(s), retired {} created chunk(s), restored {} state snapshot(s).",
+                res.tx_id,
+                res.original_action,
+                vault_name,
+                res.deactivated_overrides,
+                res.revived_chunks,
+                res.tombstoned_created_chunks,
+                res.restored_states
+            ))
+        }
+        "pin" => {
+            let cid = args
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing target_id for pin"))?;
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let guard = v_arc.lock().await;
+            let count = guard.pin_chunk(cid, caller)?;
+            Ok(format!("Pinned `{cid}` as Tier A hot memory in `{vault_name}` (updated {count} row)."))
+        }
+        "archive" => {
+            let cid = args
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing target_id for archive"))?;
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let guard = v_arc.lock().await;
+            let count = guard.archive_chunk(cid, caller)?;
+            Ok(format!("Moved `{cid}` to Cold Archive in `{vault_name}` (updated {count} row)."))
+        }
+        "forget" => {
+            let cid = args
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing target_id for forget"))?;
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let guard = v_arc.lock().await;
+            guard.tombstone_chunk(cid, "user_forget_command", caller)?;
+            Ok(format!("Tombstoned `{cid}` in `{vault_name}`. It will no longer appear in retrievals."))
+        }
+        "set_egress" => {
+            let val = args
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("local");
+            let lock_local = matches!(val.to_ascii_lowercase().as_str(), "local" | "true" | "lock");
+            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let mut guard = v_arc.lock().await;
+            guard.set_local_inference_only(lock_local)?;
+            Ok(format!(
+                "Set `local_inference_only = {lock_local}` on vault `{vault_name}`."
+            ))
+        }
+        "set_active_vault" => {
+            let target = args
+                .get("value")
+                .or_else(|| args.get("vault"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing vault name in 'value' or 'vault'"))?;
+            let clean = sanitize_vault_name(target)?;
+            state.set_active_vault(&clean).await?;
+            Ok(format!("Switched default active vault to `{clean}`."))
+        }
+        "set_breakglass_secrets" => {
+            let val = args
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("on");
+            let enabled = matches!(
+                val.to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "enable" | "enabled" | "1"
+            );
+            state.set_breakglass_secrets(enabled).await?;
+            Ok(format!(
+                "Set `allow_breakglass_secrets = {enabled}` for Break-Glass vaults."
+            ))
+        }
+        "lock_now" => {
+            let stats = state.list_all_vault_stats().await?;
+            let mut revoked_total = 0usize;
+            for vs in stats {
+                if vs.vault_kind == VaultKind::BreakGlass {
+                    let v_arc = state.get_or_open_vault(&vs.vault_name).await?;
+                    let mut guard = v_arc.lock().await;
+                    revoked_total += guard.revoke_all_breakglass_leases(&caller.user_id)?;
+                }
+            }
+            Ok(format!(
+                "Locked all Break-Glass vaults immediately (revoked {revoked_total} active lease(s))."
+            ))
+        }
+        other => Err(anyhow::anyhow!("Unknown control action: {other}")),
+    }
+}
+
+async fn render_control_card(state: &McpState, caller: &CallerContext) -> anyhow::Result<String> {
+    let cfg = state.config.read().await.clone();
+    let active = cfg.active_vault.clone();
+    let stats = state.list_all_vault_stats().await?;
+    let mut out = format!(
+        "## BrainRust Memory Control (`/brainrust`)\n\
+         - **Active Vault**: `{active}`\n\
+         - **Break-Glass Secret Storage**: `{}`\n\
+         - **Local Web GUI & Settings**: `http://127.0.0.1:{}/`\n\
+         - **Caller**: agent=`{}` user=`{}` locality=`{}`\n\n\
+         | Vault | Kind | Local-Only | Hot | Cold | Tombstoned | Overrides | Files |\n\
+         |---|---|---|---|---|---|---|---|\n",
+        cfg.allow_breakglass_secrets,
+        cfg.http_port,
+        caller.agent_id,
+        caller.user_id,
+        caller.inference_locality.as_str()
+    );
+    for s in stats {
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
+            s.vault_name,
+            s.vault_kind.as_str(),
+            s.local_inference_only,
+            s.active_hot_chunks,
+            s.active_cold_chunks,
+            s.tombstoned_chunks,
+            s.human_overrides,
+            s.manifest_files
+        ));
+    }
+    out.push_str(
+        "\n**Inline commands via `brainrust_control` or `/brainrust <command>`**:\n\
+         - `vault <personal|shared|...>` — Switch the default active vault\n\
+         - `secrets on | off` — Allow or block password/secret storage inside `breakglass`\n\
+         - `history` — View recent reversible transactions (`tx:...` / `ovr:...`)\n\
+         - `undo [last | tx:... | ovr:...]` — Revert a mistaken correction, forget, archive, or stage\n\
+         - `pin <chunk_id>` — Promote chunk to Tier A hot memory\n\
+         - `archive <chunk_id>` — Move chunk to permanent Cold Archive\n\
+         - `forget <chunk_id>` — Tombstone chunk immediately\n\
+         - `egress local | open` — Toggle `local_inference_only` on active vault\n\
+         - `lock_now` — Revoke all active Break-Glass leases immediately\n",
+    );
+    Ok(out)
+}
+
+async fn handle_prompt_get(
+    state: &McpState,
+    caller: &CallerContext,
+    id: Value,
+    params: Value,
+) -> Value {
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "brainrust" {
+        return JsonRpcResp::err(id, -32602, format!("Unknown prompt: {name}"));
+    }
+
+    let cmd_str = params
+        .get("arguments")
+        .and_then(|a| a.get("command"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("status")
+        .trim();
+
+    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+    let args = match parts.as_slice() {
+        [] | ["status"] | ["vaults"] => json!({ "action": "status" }),
+        ["history"] => json!({ "action": "history" }),
+        ["undo"] => json!({ "action": "undo", "target_id": "last" }),
+        ["undo", target] => json!({ "action": "undo", "target_id": target }),
+        ["pin", cid] => json!({ "action": "pin", "target_id": cid }),
+        ["archive", cid] => json!({ "action": "archive", "target_id": cid }),
+        ["forget", cid] => json!({ "action": "forget", "target_id": cid }),
+        ["egress", val] => json!({ "action": "set_egress", "value": val }),
+        ["vault", name] | ["use", name] => json!({ "action": "set_active_vault", "value": name }),
+        ["secrets", val] => json!({ "action": "set_breakglass_secrets", "value": val }),
+        ["lock_now"] | ["lock-now"] => json!({ "action": "lock_now" }),
+        _ => json!({ "action": "status" }),
+    };
+
+    match exec_control(state, caller, &args).await {
+        Ok(card) => JsonRpcResp::ok(
+            id,
+            json!({
+                "description": "BrainRust memory control card",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": card
+                        }
+                    }
+                ]
+            }),
+        ),
+        Err(err) => JsonRpcResp::err(id, -32000, err.to_string()),
+    }
+}

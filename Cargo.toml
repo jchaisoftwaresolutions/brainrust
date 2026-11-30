@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/brainrust-core",
+    "crates/brainrust-ingest",
+    "crates/brainrust-mcp",
+    "crates/brainrust-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Small-Business-1.0.0"
+
+[workspace.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+sqlite-vec = "0.1.6"
+zerocopy = "0.7"
+aes-gcm = "0.10"
+aes = "0.8"
+ctr = "0.9"
+cipher = "0.4"
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+bip39 = { version = "2.1", features = ["rand"] }
+zeroize = { version = "1.8", features = ["derive"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+candle-core = "0.8"
+candle-nn = "0.8"
+candle-transformers = "0.8"
+safetensors = "0.4"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["full"] }
+futures-core = "0.3"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+ignore = "0.4"
+pdf-extract = "0.7"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+csv = "1.3"
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.11"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "2"
+tempfile = "3"
+tower = "0.5"
+http-body-util = "0.1"
+async-trait = "0.1"

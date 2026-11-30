@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BrainRust — Local Encrypted Memory Control</title>
+<style>
+  :root {
+    --bg: #0d1117; --surface: #161b22; --surface2: #1f2630; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950;
+    --warn: #d29922; --danger: #f85149; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 22px; background: var(--surface); border-bottom: 1px solid var(--border); gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+  .pill { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); font-family: var(--mono); }
+  .pill.ok { color: var(--ok); border-color: rgba(63,185,80,0.4); }
+  .pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.4); }
+  .pill.danger { color: var(--danger); border-color: rgba(248,81,73,0.4); }
+  main { max-width: 1120px; margin: 20px auto; padding: 0 18px 40px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+  .tab { background: var(--surface); color: var(--muted); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.9rem; }
+  .tab.active { color: var(--text); border-color: var(--accent); background: rgba(88,166,255,0.12); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .card h2, .card h3 { margin-top: 0; font-size: 1rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input, select, textarea { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 0.9rem; }
+  textarea { width: 100%; min-height: 70px; font-family: inherit; }
+  button { background: var(--surface2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 12px; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
+  button.primary { background: #1f6feb; border-color: #388bfd; }
+  button.ok { background: #238636; border-color: #2ea043; }
+  button.danger { background: #da3633; border-color: #f85149; }
+  button.warn { background: #9e6a03; border-color: #d29922; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  code, pre { font-family: var(--mono); font-size: 0.82rem; }
+  .chunk { border: 1px solid var(--border); background: var(--bg); border-radius: 8px; padding: 12px; margin-top: 10px; }
+  .chunk-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; color: var(--muted); font-size: 0.8rem; font-family: var(--mono); }
+  .hidden { display: none !important; }
+  .banner { border: 1px solid var(--warn); background: rgba(210,153,34,0.12); padding: 14px 16px; border-radius: 10px; margin-bottom: 16px; }
+  .toast { position: fixed; bottom: 18px; right: 18px; background: var(--surface2); border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; font-size: 0.88rem; z-index: 99; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>BrainRust</span>
+    <span class="pill ok">Local AES-256-GCM</span>
+    <span id="active-vault-pill" class="pill">vault: —</span>
+  </div>
+  <div class="row">
+    <button class="danger" onclick="lockAllNow()">Lock All Break-Glass Now</button>
+    <button onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <div id="auth-panel" class="card hidden">
+    <h2>Unlock Local Web GUI</h2>
+    <p style="color:var(--muted)">Enter your BrainRust local <code>gui_token</code> (printed by <code>brainrust init</code> / <code>brainrust ui</code> and saved in <code>config.toml</code>).</p>
+    <div class="row">
+      <input id="auth-token-input" type="password" placeholder="gui_token" style="min-width:300px" />
+      <button class="primary" onclick="submitToken()">Authenticate</button>
+    </div>
+  </div>
+
+  <div id="unlock-banner" class="banner hidden">
+    <h3>Break-Glass Unlock Request</h3>
+    <div id="unlock-details" style="margin-bottom:10px"></div>
+    <div class="row">
+      <button class="ok" onclick="approveActiveReq(true, 300, false)">Approve Single-Use (5m)</button>
+      <button class="primary" onclick="approveActiveReq(false, 300, false)">Approve 5-Min Lease</button>
+      <button class="warn" onclick="approveActiveReq(true, 300, true)">Approve Single-Use + Cloud Override</button>
+      <button class="danger" onclick="denyActiveReq()">Deny</button>
+    </div>
+  </div>
+
+  <div id="app-body" class="hidden">
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('vaults', this)">Vaults &amp; Egress</button>
+      <button class="tab" onclick="showTab('breakglass', this)">Break-Glass Vault</button>
+      <button class="tab" onclick="showTab('search', this)">Search &amp; Stage</button>
+      <button class="tab" onclick="showTab('history', this)">History &amp; Undo</button>
+      <button class="tab" onclick="showTab('audit', this)">Audit Log</button>
+      <button class="tab" onclick="showTab('settings', this)">Settings &amp; Quick Setup</button>
+    </div>
+
+    <section id="tab-vaults" class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+        <h2 style="margin:0">Encrypted Vaults</h2>
+        <div class="row">
+          <input id="new-vault-name" placeholder="new_vault_name" />
+          <select id="new-vault-kind">
+            <option value="hot_active">hot_active</option>
+            <option value="cold_archive">cold_archive</option>
+            <option value="breakglass">breakglass</option>
+          </select>
+          <label style="font-size:0.85rem"><input type="checkbox" id="new-vault-local" /> Local-Only</label>
+          <button class="primary" onclick="createVault()">Create Vault</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Vault</th><th>Kind</th><th>Egress Lock</th><th>Hot</th><th>Cold</th><th>Tombstoned</th><th>Overrides</th><th>Files</th><th>Actions</th></tr></thead>
+        <tbody id="vaults-tbody"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-breakglass" class="card hidden">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 style="margin:0">Break-Glass Requests &amp; Active Leases</h2>
+        <div class="row">
+          <button class="primary" onclick="approveDirectLease(300, false)">Mint 5m Lease</button>
+          <button class="danger" onclick="lockAllNow()">Lock All Now</button>
+        </div>
+      </div>
+      <h3>Pending &amp; Recent Requests</h3>
+      <table>
+        <thead><tr><th>Req ID</th><th>Query</th><th>Caller</th><th>Hits</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody id="bg-reqs-tbody"></tbody>
+      </table>
+      <h3 style="margin-top:16px">Leases</h3>
+      <table>
+        <thead><tr><th>Lease ID</th><th>Single-Use</th><th>Cloud Override</th><th>Consumed</th><th>Revoked</th><th>Approved By</th></tr></thead>
+        <tbody id="bg-leases-tbody"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-search" class="hidden">
+      <div class="card">
+        <h2>Search &amp; Manage Chunks</h2>
+        <div class="row">
+          <input id="search-query" placeholder="Search encrypted memory..." style="flex:1; min-width:240px" />
+          <select id="search-vault"></select>
+          <input id="search-project" placeholder="project (optional)" style="width:150px" />
+          <label style="font-size:0.85rem"><input type="checkbox" id="search-archive" /> Include Cold</label>
+          <button class="primary" onclick="runSearch()">Search</button>
+        </div>
+        <div id="search-results" style="margin-top:12px"></div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h3>Stage Note</h3>
+          <div class="row" style="margin-bottom:8px">
+            <select id="stage-vault"></select>
+            <input id="stage-project" value="default" placeholder="project" style="width:130px" />
+            <select id="stage-tier"><option value="user_stated">user_stated (Tier A)</option><option value="agent_inferred">agent_inferred (Tier B)</option></select>
+            <select id="stage-temp"><option value="hot">hot</option><option value="cold">cold</option></select>
+          </div>
+          <textarea id="stage-content" placeholder="Decision, config, or preference to encrypt and store..."></textarea>
+          <button class="primary" style="margin-top:8px" onclick="stageNote()">Stage Encrypted Note</button>
+        </div>
+        <div class="card">
+          <h3>Record Human Correction</h3>
+          <div class="row" style="margin-bottom:8px">
+            <select id="corr-vault"></select>
+            <input id="corr-project" value="default" placeholder="project" style="width:130px" />
+          </div>
+          <input id="corr-wrong" placeholder="Wrong claim (e.g. 10.10.40.12)" style="width:100%; margin-bottom:8px" />
+          <input id="corr-right" placeholder="Corrected ground truth" style="width:100%; margin-bottom:8px" />
+          <button class="warn" onclick="recordCorrection()">Apply Override</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-history" class="card hidden">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 style="margin:0">Mutation Ledger &amp; Lossless Undo</h2>
+        <div class="row">
+          <select id="history-vault" onchange="loadHistory()"></select>
+          <button class="warn" onclick="undoMutation('last')">Undo Last Active</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Tx ID</th><th>Action</th><th>Status</th><th>Timestamp</th><th>Summary</th><th>Action</th></tr></thead>
+        <tbody id="history-tbody"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-audit" class="card hidden">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h2 style="margin:0">Immutable Audit Trail</h2>
+        <select id="audit-vault" onchange="loadAudit()"></select>
+      </div>
+      <table>
+        <thead><tr><th>ID</th><th>Timestamp</th><th>Agent</th><th>User</th><th>Locality</th><th>Action</th><th>Details</th></tr></thead>
+        <tbody id="audit-tbody"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-settings" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <h3>Vault &amp; Credential Policy</h3>
+          <p class="muted" style="font-size:0.86rem; margin-top:0">
+            <code>personal</code> = private notes, <code>shared</code> = team/public docs (searched automatically alongside your active vault), <code>breakglass</code> = locked human-approved vault.
+          </p>
+          <div class="row" style="margin-bottom:10px">
+            <label style="min-width:140px; font-size:0.88rem">Active Default Vault</label>
+            <select id="set-active-vault" style="flex:1"></select>
+          </div>
+          <label class="row" style="font-size:0.88rem; margin-bottom:12px">
+            <input type="checkbox" id="set-bg-secrets" />
+            <span>Allow encrypted passwords &amp; API tokens inside <code>breakglass</code> (still blocked in <code>personal</code>/<code>shared</code>)</span>
+          </label>
+          <button class="primary" onclick="saveSettings()">Save Vault Policy</button>
+        </div>
+
+        <div class="card">
+          <h3>Open WebUI &amp; MCP Quick Connect</h3>
+          <p class="muted" style="font-size:0.86rem; margin-top:0">
+            In Open WebUI: <strong>Admin &rarr; Settings &rarr; Integrations &rarr; External Tool Servers (+)</strong>
+          </p>
+          <div class="row" style="margin-bottom:10px">
+            <input id="mcp-connect-url" readonly style="flex:1; font-family:monospace" />
+            <button onclick="copyMcpUrl()">Copy URL</button>
+          </div>
+          <ol style="font-size:0.84rem; color:var(--muted); padding-left:18px; line-height:1.55; margin:0">
+            <li>Change Type to <strong>MCP (Streamable HTTP)</strong></li>
+            <li>Set ID to <code>brainrust</code> (and optional Bearer token if set)</li>
+            <li>Open the tool's <strong>Access</strong> lock &rarr; set Visibility from <em>Private</em> to <strong>Public</strong> (or grant your group)</li>
+            <li>Open <strong>Workspace &rarr; Models</strong> &rarr; enable <code>brainrust</code> under Tools and set Function Calling to <strong>Native</strong></li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>HTTP Listener &amp; Optional Verifier LLM</h3>
+        <div class="grid">
+          <div>
+            <div class="row" style="margin-bottom:8px">
+              <label style="min-width:120px; font-size:0.86rem">Bind Host</label>
+              <select id="set-http-host" style="flex:1">
+                <option value="127.0.0.1">127.0.0.1 (Localhost only)</option>
+                <option value="0.0.0.0">0.0.0.0 (LAN / Docker accessible)</option>
+              </select>
+            </div>
+            <div class="row" style="margin-bottom:8px">
+              <label style="min-width:120px; font-size:0.86rem">HTTP Port</label>
+              <input id="set-http-port" type="number" min="1" max="65535" style="width:120px" />
+            </div>
+          </div>
+          <div>
+            <label class="row" style="font-size:0.86rem; margin-bottom:8px">
+              <input type="checkbox" id="set-ver-enabled" />
+              <span>Enable Logprob Fact Verifier (<code>verify_claim</code> LLM endpoint)</span>
+            </label>
+            <div class="row" style="margin-bottom:8px">
+              <input id="set-ver-url" placeholder="http://127.0.0.1:8080/v1" style="flex:1" />
+              <input id="set-ver-model" placeholder="Model ID (e.g. Qwen3-4B)" style="flex:1" />
+            </div>
+            <div class="row">
+              <input id="set-ver-key" type="password" placeholder="API key (leave blank to keep existing)" style="flex:1" />
+              <span id="set-ver-key-badge" class="pill">key: unset</span>
+            </div>
+          </div>
+        </div>
+        <button class="primary" style="margin-top:12px" onclick="saveSettings()">Save All Settings</button>
+      </div>
+    </section>
+  </div>
+</main>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+let state = { vaults: [], activeVault: 'personal', unlockReqId: null };
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  setTimeout(() => el.classList.add('hidden'), 3500);
+}
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, credentials: 'same-origin', headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  if (res.status === 401) {
+    document.getElementById('auth-panel').classList.remove('hidden');
+    document.getElementById('app-body').classList.add('hidden');
+    throw new Error('Unauthorized');
+  }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+async function submitToken() {
+  const token = document.getElementById('auth-token-input').value.trim();
+  await api('/api/v1/auth', 'POST', { token });
+  document.getElementById('auth-panel').classList.add('hidden');
+  document.getElementById('app-body').classList.remove('hidden');
+  await refreshAll();
+}
+
+function showTab(name, btn) {
+  ['vaults','breakglass','search','history','audit','settings'].forEach(t => {
+    document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+  });
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  if (name === 'history') loadHistory();
+  if (name === 'audit') loadAudit();
+  if (name === 'breakglass') loadBreakglass();
+  if (name === 'settings') loadSettings();
+}
+
+function populateVaultSelects() {
+  const names = state.vaults.map(v => v.vault_name);
+  ['search-vault','stage-vault','corr-vault','history-vault','audit-vault','set-active-vault'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = '';
+    if (id === 'search-vault') {
+      const allOpt = document.createElement('option');
+      allOpt.value = 'all'; allOpt.textContent = 'all';
+      sel.appendChild(allOpt);
+    }
+    names.forEach(n => {
+      const opt = document.createElement('option');
+      opt.value = n; opt.textContent = n;
+      sel.appendChild(opt);
+    });
+    if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+    else if (names.includes(state.activeVault)) sel.value = state.activeVault;
+  });
+}
+
+async function refreshAll() {
+  try {
+    const ov = await api('/api/v1/overview');
+    document.getElementById('auth-panel').classList.add('hidden');
+    document.getElementById('app-body').classList.remove('hidden');
+    state.vaults = ov.vaults || [];
+    state.activeVault = ov.active_vault || 'personal';
+    document.getElementById('active-vault-pill').textContent = 'active: ' + state.activeVault;
+    renderVaults();
+    populateVaultSelects();
+    await loadBreakglass();
+    checkUnlockPath();
+  } catch (e) {
+    if (e.message !== 'Unauthorized') toast(e.message);
+  }
+}
+
+function renderVaults() {
+  const tb = document.getElementById('vaults-tbody');
+  tb.innerHTML = '';
+  state.vaults.forEach(v => {
+    const tr = document.createElement('tr');
+    const isAct = v.vault_name === state.activeVault;
+    tr.innerHTML = `
+      <td><code>${v.vault_name}</code> ${isAct ? '<span class="pill ok">active</span>' : ''}</td>
+      <td>${v.vault_kind}</td>
+      <td><span class="pill ${v.local_inference_only ? 'warn' : ''}">${v.local_inference_only ? 'local_only' : 'open'}</span></td>
+      <td>${v.active_hot_chunks}</td>
+      <td>${v.active_cold_chunks}</td>
+      <td>${v.tombstoned_chunks}</td>
+      <td>${v.human_overrides}</td>
+      <td>${v.manifest_files}</td>
+      <td class="row">
+        <button onclick="setActiveVault('${v.vault_name}')">Set Active</button>
+        <button onclick="toggleEgress('${v.vault_name}', ${!v.local_inference_only})">${v.local_inference_only ? 'Allow Cloud' : 'Lock Local'}</button>
+      </td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function createVault() {
+  const name = document.getElementById('new-vault-name').value.trim();
+  const kind = document.getElementById('new-vault-kind').value;
+  const local_inference_only = document.getElementById('new-vault-local').checked;
+  if (!name) return;
+  await api('/api/v1/vaults', 'POST', { name, kind, local_inference_only });
+  document.getElementById('new-vault-name').value = '';
+  toast('Vault ready: ' + name);
+  await refreshAll();
+}
+
+async function setActiveVault(name) {
+  await api('/api/v1/vaults', 'POST', { name, set_active: true });
+  toast('Active vault: ' + name);
+  await refreshAll();
+}
+
+async function toggleEgress(name, local_only) {
+  await api(`/api/v1/vaults/${encodeURIComponent(name)}/egress`, 'POST', { local_inference_only: local_only });
+  toast(`Updated egress on ${name}`);
+  await refreshAll();
+}
+
+function checkUnlockPath() {
+  const params = new URLSearchParams(window.location.search);
+  const urlTab = params.get('tab');
+  const tabs = ['vaults','breakglass','search','history','audit','settings'];
+  if (urlTab && tabs.includes(urlTab) && !state._initialTabApplied) {
+    state._initialTabApplied = true;
+    const btn = document.querySelectorAll('.tab')[tabs.indexOf(urlTab)];
+    showTab(urlTab, btn);
+  }
+  const m = window.location.pathname.match(/^\/unlock\/(bgreq:[a-f0-9]+)$/i);
+  if (!m) return;
+  state.unlockReqId = m[1];
+  const banner = document.getElementById('unlock-banner');
+  const details = document.getElementById('unlock-details');
+  banner.classList.remove('hidden');
+  const found = (window._bgReqs || []).find(r => r.req_id === state.unlockReqId);
+  if (found) {
+    details.innerHTML = `Request <code>${found.req_id}</code> from agent <code>${found.agent_id}</code> (user <code>${found.user_id}</code>) matched <strong>${found.matching_hits}</strong> locked record(s) for query: <code>${found.query}</code> (status: <strong>${found.status}</strong>).`;
+  } else {
+    details.innerHTML = `Pending Break-Glass request: <code>${state.unlockReqId}</code>`;
+  }
+}
+
+async function loadBreakglass() {
+  const bg = await api('/api/v1/breakglass');
+  window._bgReqs = bg.requests || [];
+  const rtb = document.getElementById('bg-reqs-tbody');
+  rtb.innerHTML = '';
+  (bg.requests || []).forEach(r => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><code>${r.req_id}</code></td>
+      <td>${r.query}</td>
+      <td>${r.agent_id} / ${r.user_id}</td>
+      <td>${r.matching_hits}</td>
+      <td>${r.status}</td>
+      <td class="row">
+        <button class="ok" onclick="approveReq('${r.req_id}', '${r.vault}', true, 300, false)">1-Use</button>
+        <button class="primary" onclick="approveReq('${r.req_id}', '${r.vault}', false, 300, false)">5m Lease</button>
+        <button class="danger" onclick="denyReq('${r.req_id}', '${r.vault}')">Deny</button>
+      </td>`;
+    rtb.appendChild(tr);
+  });
+  const ltb = document.getElementById('bg-leases-tbody');
+  ltb.innerHTML = '';
+  (bg.leases || []).forEach(l => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><code>${l.lease_id}</code> (${l.vault})</td><td>${l.single_use}</td><td>${l.allow_cloud_override}</td><td>${l.consumed}</td><td>${l.revoked}</td><td>${l.approved_by}</td>`;
+    ltb.appendChild(tr);
+  });
+}
+
+async function approveActiveReq(single_use, duration_secs, allow_cloud_override) {
+  await approveReq(state.unlockReqId, 'breakglass', single_use, duration_secs, allow_cloud_override);
+  document.getElementById('unlock-banner').classList.add('hidden');
+}
+
+async function denyActiveReq() {
+  await denyReq(state.unlockReqId, 'breakglass');
+  document.getElementById('unlock-banner').classList.add('hidden');
+}
+
+async function approveDirectLease(duration_secs, single_use) {
+  await approveReq(null, 'breakglass', single_use, duration_secs, false);
+}
+
+async function approveReq(req_id, vault, single_use, duration_secs, allow_cloud_override) {
+  const res = await api('/api/v1/breakglass/approve', 'POST', { req_id, vault, single_use, duration_secs, allow_cloud_override });
+  toast('Approved lease ' + res.lease.lease_id);
+  await loadBreakglass();
+}
+
+async function denyReq(req_id, vault) {
+  await api('/api/v1/breakglass/deny', 'POST', { req_id, vault });
+  toast('Denied ' + req_id);
+  await loadBreakglass();
+}
+
+async function lockAllNow() {
+  const res = await api('/api/v1/breakglass/lock-now', 'POST', {});
+  toast('Locked Break-Glass vaults (revoked ' + res.revoked + ' lease(s))');
+  await loadBreakglass();
+}
+
+async function runSearch() {
+  const query = document.getElementById('search-query').value.trim();
+  const vault = document.getElementById('search-vault').value;
+  const project = document.getElementById('search-project').value.trim() || null;
+  const include_cold = document.getElementById('search-archive').checked;
+  if (!query) return;
+  const res = await api('/api/v1/search', 'POST', { query, vault, project, include_cold, top_k: 12 });
+  const box = document.getElementById('search-results');
+  box.innerHTML = '';
+  (res.results || []).forEach(r => {
+    (r.overrides || []).forEach(ov => {
+      const div = document.createElement('div');
+      div.className = 'chunk';
+      div.innerHTML = `<div class="chunk-head"><span>OVERRIDE ${ov.override_id} | vault:${r.vault} | project:${ov.project_id}</span></div><div><strong>${ov.corrected_fact}</strong> <em>(supersedes: ${ov.wrong_claim})</em></div>`;
+      box.appendChild(div);
+    });
+    (r.chunks || []).forEach(c => {
+      const div = document.createElement('div');
+      div.className = 'chunk';
+      div.innerHTML = `
+        <div class="chunk-head">
+          <span>${c.chunk_id} | vault:${r.vault} | ${c.trust_tier} | ${c.temperature} | ${c.created_at}</span>
+          <span class="row">
+            <button onclick="chunkAction('${r.vault}','pin','${c.chunk_id}')">Pin</button>
+            <button onclick="chunkAction('${r.vault}','archive','${c.chunk_id}')">Archive</button>
+            <button class="danger" onclick="chunkAction('${r.vault}','forget','${c.chunk_id}')">Forget</button>
+          </span>
+        </div>
+        <div>${c.verbatim_text}</div>`;
+      box.appendChild(div);
+    });
+  });
+  if (!box.children.length) box.innerHTML = '<p style="color:var(--muted)">No matching chunks.</p>';
+}
+
+async function chunkAction(vault, action, chunk_id) {
+  await api('/api/v1/chunk-action', 'POST', { vault, action, chunk_id });
+  toast(action + ' applied to ' + chunk_id);
+  await runSearch();
+}
+
+async function stageNote() {
+  const vault = document.getElementById('stage-vault').value;
+  const project = document.getElementById('stage-project').value.trim() || 'default';
+  const trust_tier = document.getElementById('stage-tier').value;
+  const temperature = document.getElementById('stage-temp').value;
+  const content = document.getElementById('stage-content').value.trim();
+  if (!content) return;
+  const res = await api('/api/v1/stage', 'POST', { vault, project, trust_tier, temperature, content });
+  document.getElementById('stage-content').value = '';
+  toast('Staged tx ' + (res.tx_id || 'ok'));
+  await refreshAll();
+}
+
+async function recordCorrection() {
+  const vault = document.getElementById('corr-vault').value;
+  const project = document.getElementById('corr-project').value.trim() || 'default';
+  const wrong_fact = document.getElementById('corr-wrong').value.trim();
+  const corrected_fact = document.getElementById('corr-right').value.trim();
+  if (!wrong_fact || !corrected_fact) return;
+  const res = await api('/api/v1/correction', 'POST', { vault, project, wrong_fact, corrected_fact });
+  document.getElementById('corr-wrong').value = '';
+  document.getElementById('corr-right').value = '';
+  toast('Recorded override ' + res.override_id);
+  await refreshAll();
+}
+
+async function loadHistory() {
+  const vault = document.getElementById('history-vault').value || state.activeVault;
+  const rows = await api('/api/v1/history/' + encodeURIComponent(vault));
+  const tb = document.getElementById('history-tbody');
+  tb.innerHTML = '';
+  (rows.mutations || []).forEach(m => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><code>${m.tx_id}</code></td>
+      <td>${m.action}</td>
+      <td><span class="pill ${m.undone ? '' : 'ok'}">${m.undone ? 'undone' : 'active'}</span></td>
+      <td>${m.created_at}</td>
+      <td>${m.summary}</td>
+      <td>${m.undone ? '' : `<button class="warn" onclick="undoMutation('${m.tx_id}')">Undo</button>`}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function undoMutation(target_id) {
+  const vault = document.getElementById('history-vault').value || state.activeVault;
+  const res = await api('/api/v1/undo', 'POST', { vault, target_id });
+  toast('Reverted ' + res.tx_id);
+  await loadHistory();
+  await refreshAll();
+}
+
+async function loadAudit() {
+  const vault = document.getElementById('audit-vault').value || state.activeVault;
+  const res = await api('/api/v1/audit/' + encodeURIComponent(vault));
+  const tb = document.getElementById('audit-tbody');
+  tb.innerHTML = '';
+  (res.entries || []).forEach(e => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${e.id}</td><td>${e.timestamp}</td><td>${e.agent_id}</td><td>${e.user_id}</td><td>${e.inference_locality}</td><td>${e.action}</td><td>${e.details}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function loadSettings() {
+  const s = await api('/api/v1/settings');
+  const activeSel = document.getElementById('set-active-vault');
+  if ([...activeSel.options].some(o => o.value === s.active_vault)) {
+    activeSel.value = s.active_vault;
+  }
+  document.getElementById('set-bg-secrets').checked = !!s.allow_breakglass_secrets;
+  const hostSel = document.getElementById('set-http-host');
+  if (![...hostSel.options].some(o => o.value === s.http_host)) {
+    const opt = document.createElement('option');
+    opt.value = s.http_host; opt.textContent = s.http_host;
+    hostSel.appendChild(opt);
+  }
+  hostSel.value = s.http_host;
+  document.getElementById('set-http-port').value = s.http_port;
+  const v = s.verifier || {};
+  document.getElementById('set-ver-enabled').checked = !!v.enabled;
+  document.getElementById('set-ver-url').value = v.base_url || '';
+  document.getElementById('set-ver-model').value = v.model || '';
+  document.getElementById('set-ver-key').value = '';
+  const badge = document.getElementById('set-ver-key-badge');
+  badge.textContent = v.has_api_key ? 'key: configured' : 'key: unset';
+  badge.className = 'pill ' + (v.has_api_key ? 'ok' : '');
+  const connectHost = (s.http_host === '0.0.0.0') ? (location.hostname || 'localhost') : s.http_host;
+  document.getElementById('mcp-connect-url').value = `http://${connectHost}:${s.http_port}/mcp`;
+}
+
+async function saveSettings() {
+  const payload = {
+    active_vault: document.getElementById('set-active-vault').value,
+    allow_breakglass_secrets: document.getElementById('set-bg-secrets').checked,
+    http_host: document.getElementById('set-http-host').value,
+    http_port: parseInt(document.getElementById('set-http-port').value, 10),
+    verifier_enabled: document.getElementById('set-ver-enabled').checked,
+    verifier_base_url: document.getElementById('set-ver-url').value.trim(),
+    verifier_model: document.getElementById('set-ver-model').value.trim(),
+  };
+  const keyVal = document.getElementById('set-ver-key').value.trim();
+  if (keyVal) payload.verifier_api_key = keyVal;
+  const res = await api('/api/v1/settings', 'POST', payload);
+  toast(res.restart_needed ? 'Settings saved (restart service to apply host/port/verifier changes)' : 'Settings saved and applied live');
+  await refreshAll();
+  await loadSettings();
+}
+
+function copyMcpUrl() {
+  const el = document.getElementById('mcp-connect-url');
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(el.value);
+  } else {
+    el.select();
+    document.execCommand('copy');
+  }
+  toast('Copied MCP URL');
+}
+
+refreshAll();
+</script>
+</body>
+</html>

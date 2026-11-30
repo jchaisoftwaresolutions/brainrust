@@ -1,0 +1,133 @@
+# BrainRust User Guide
+
+BrainRust gives your local and cloud AI assistants **persistent, AES-256-GCM encrypted memory** with deterministic secret protection, lossless correction undo, and zero cloud dependencies for embeddings or reranking.
+
+---
+
+## 1. Turnkey One-Command Install & Background Service
+
+### Windows (PowerShell)
+```powershell
+.\scripts\setup.ps1
+```
+
+### Linux / macOS (Bash)
+```bash
+./scripts/setup.sh
+```
+
+Or run directly if `brainrust` is already on your `PATH`:
+
+```bash
+brainrust setup --lan --service --install-clients
+```
+
+What `brainrust setup` does automatically:
+1. Generates your master encryption key (stored in the OS Keychain, or restricted keyfile with `--headless`) and prints your **24-word BIP-39 recovery mnemonic** once.
+2. Downloads the pure-Rust local embedding & cross-encoder reranking models (`BAAI/bge-small-en-v1.5` and `cross-encoder/ms-marco-MiniLM-L-6-v2`).
+3. Initializes **three ready-to-use encrypted vaults**: `personal`, `shared`, and `breakglass`.
+4. With `--lan`, sets `http_host = "0.0.0.0"` so Docker containers (like Open WebUI) and LAN tools can reach `/mcp`.
+5. With `--service`, registers and starts BrainRust as a native background OS service:
+   - **Windows**: Hidden background launcher in Startup (`BrainRustServer.vbs`)
+   - **Linux**: User systemd unit (`~/.config/systemd/user/brainrust.service`)
+   - **macOS**: User LaunchAgent (`~/Library/LaunchAgents/io.brainrust.server.plist`)
+
+Manage the background service anytime:
+```bash
+brainrust service status
+brainrust service stop
+brainrust service start
+brainrust service uninstall
+```
+
+---
+
+## 2. Personal vs. Shared vs. Break-Glass Vaults
+
+BrainRust ships with three default vaults so you don't have to organize anything up front:
+
+| Vault | Purpose | Egress Lock | Automatic Search | Secret Storage (`passwords` / `API keys`) |
+|---|---|---|---|---|
+| **`personal`** *(active default)* | Private notes, personal workflows, dev preferences | `open` (toggleable) | Included by default | **Blocked** (guides agent to `breakglass`) |
+| **`shared`** | Team docs, shared infra IPs, project architecture | `open` (toggleable) | **Automatically searched** alongside your active vault | **Blocked** |
+| **`breakglass`** | Passwords, API tokens, legal/medical/financial records | **`local_only` ON** | Never searched unless explicitly queried via `search_breakglass` **and** unlocked by a human | **Allowed (encrypted)** & gated behind Break-Glass lease |
+
+![BrainRust Local Web GUI — Vaults Overview](images/brainrust-web-gui-vaults.png)
+
+### Telling Your AI Where to Save Notes
+Just talk naturally in Open WebUI, Claude, or Cursor:
+- **Personal note** *(goes to active default `personal`)*:
+  > *"Remember that I prefer Rust 2024 idioms and `tokio` over `async-std`."*
+- **Shared / team note** *(goes to `shared`, found by everyone)*:
+  > *"Save this to my shared vault: our staging database moved to `pg-stage:5433`."*
+- **Searching**: You don't need to specify a vault! When you ask *"What port is staging Postgres on?"*, `search_memory` automatically searches **both** your active vault (`personal`) and `shared`.
+
+---
+
+## 3. How to Store and Retrieve a Password or API Token Safely
+
+Standard memory vaults (`personal` and `shared`) **intentionally reject** raw passwords, private keys, AWS/OpenAI/GitHub tokens, and SSNs so credentials never slip into normal summaries or cloud-synced prompts.
+
+When you genuinely want BrainRust to hold a credential in AES-256-GCM encrypted storage behind human approval:
+
+### Storing a Password
+Ask your assistant:
+> *"Store this in my breakglass vault: our Proxmox host root IPMI password is `Correct-Horse-Battery-99!`"*
+
+BrainRust routes `stage_note(..., vault="breakglass")`:
+- The secret is encrypted at rest with your vault key inside `breakglass.brvault`.
+- Because `breakglass` defaults to `local_inference_only = true`, **cloud models are strictly blocked** from reading it unless you explicitly grant a Cloud Override during approval.
+- Normal `search_memory` calls will **never** surface records from `breakglass`.
+
+### Retrieving & Unlocking a Stored Password
+1. Ask your assistant:
+   > *"Look up the Proxmox IPMI password in my breakglass vault."*
+2. The assistant calls `search_breakglass`. If locked, BrainRust returns **zero plaintext** and prints a one-click localhost approval URL:
+   `http://127.0.0.1:8765/unlock/bgreq:...`
+3. Open that URL in your browser (or run `brainrust unlock bgreq:... --single-use`):
+
+![BrainRust Break-Glass Human Approval Banner](images/brainrust-breakglass-unlock.png)
+
+4. Choose **Approve Single-Use (5m)** *(recommended for passwords — automatically re-locks immediately after 1 read!)* or **Approve 5-Min Lease**.
+5. Ask the assistant *"Retry that lookup"* — it reads the encrypted record once, answers you, and the lease immediately locks again.
+6. **Emergency Kill Switch**: Type `/brainrust lock_now` in chat or click **Lock All Now** in the Web GUI to revoke every active lease immediately.
+
+---
+
+## 4. Changing Settings & Undoing Mistakes
+
+You can configure BrainRust either **right inside chat** or in the **Local Web GUI** (`http://127.0.0.1:8765/?tab=settings`).
+
+### Option A — Web GUI (**Settings & Quick Setup** tab)
+Open the Local Web GUI URL printed during `brainrust setup` (also shown when you type `/brainrust status` in chat):
+
+![BrainRust Web GUI — Settings and Quick Setup](images/brainrust-web-gui-settings.png)
+
+From **Settings & Quick Setup** you can:
+- Switch the default active vault (`personal` vs `shared` vs custom).
+- Toggle **Allow encrypted passwords & API tokens inside `breakglass`**.
+- Switch Bind Host between `127.0.0.1` (localhost-only) and `0.0.0.0` (LAN / Open WebUI Docker).
+- Configure or toggle the optional **Logprob Fact Verifier** (`verify_claim` endpoint, model, and API key — never exposed back to the browser).
+- Copy your ready-to-paste Open WebUI MCP URL (`http://.../mcp`).
+
+### Option B — Inside Chat (Open WebUI / Claude / Cursor)
+Ask your assistant in plain English, or invoke `/brainrust` (`brainrust_control`):
+- `/brainrust status` — Show vaults, active settings, and your Local Web GUI link
+- `/brainrust vault shared` — Switch your default write vault to `shared` (or `personal`)
+- `/brainrust secrets off` / `/brainrust secrets on` — Disable or re-enable password storage in `breakglass`
+- `/brainrust egress local` / `/brainrust egress open` — Toggle Model Egress Lock on the active vault
+- `/brainrust history` — List recent memory writes, corrections, and deletions (`tx:...`)
+- `/brainrust undo` *(or `/brainrust undo tx:...`)* — **Lossless Undo!** If you corrected the model and later realized you were wrong (or accidentally deleted a memory), BrainRust reverts the override and restores every tombstoned chunk identically.
+
+---
+
+## 5. Ingesting Manuals & Codebases (Read-Only Reference Vaults)
+
+Index an entire repository, SOP folder, PDF manual, or DOCX corpus into an encrypted read-only `.brvault`:
+
+```bash
+brainrust ingest ./docs --vault team_manuals --local-only
+```
+
+- Only modified/new files are re-chunked (tracked by `mtime` + `SHA-256`), and deleted files are cleanly tombstoned.
+- Search any reference vault anytime with `search_archive` or `brainrust search "..." --archive`.

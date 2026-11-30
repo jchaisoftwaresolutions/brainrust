@@ -1,0 +1,10 @@
+/target/
+/target_*/
+*.brvault
+*.brvault-journal
+*.brvault-wal
+*.key
+*.bak
+.DS_Store
+.env
+ProjectDiscussion.pdf
