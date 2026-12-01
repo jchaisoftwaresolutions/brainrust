@@ -1,5 +1,7 @@
 /target/
 /target_*/
+__pycache__/
+*.pyc
 *.brvault
 *.brvault-journal
 *.brvault-wal

@@ -1,4 +1,9 @@
 pub mod extractors;
+pub mod mempalace;
+
+pub use mempalace::{
+    discover_mempalace_path, import_mempalace, MemPalaceImportOptions, MemPalaceImportStats,
+};
 
 use anyhow::{Context, Result};
 use brainrust_core::{

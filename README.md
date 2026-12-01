@@ -42,7 +42,8 @@ This single command:
 
 ## Documentation & Visual Guides
 
-- **[User Guide](docs/USER_GUIDE.md)** — `personal` vs `shared` vs `breakglass`, storing & retrieving passwords safely behind Break-Glass approval, `/brainrust` chat commands, Web GUI settings, and lossless Undo.
+- **[User Guide](docs/USER_GUIDE.md)** — `personal` vs `shared` vs `breakglass`, storing & retrieving emergency credentials safely in the Web GUI (`/?tab=breakglass`), `/brainrust help`, Web GUI settings, and lossless Undo.
+- **[Hermes Agent & MemPalace Migration Guide](docs/HERMES_MIGRATION.md)** — Turnkey `brainrust setup-hermes` plugin install and read-only `brainrust import-mempalace` migration (`chroma.sqlite3`, `sqlite_exact.sqlite3`, `knowledge_graph.sqlite3`, `diary.jsonl`, `mempalace export` Markdown).
 - **[Open WebUI Visual Setup Guide](docs/OPEN_WEBUI_SETUP.md)** — Step-by-step screenshots covering MCP Streamable HTTP type, Tool ID, Access Control (`Private → Public`), and per-model Native Function Calling.
 - **[Client Integrations Guide](docs/CLIENT_INTEGRATIONS.md)** — Claude Desktop, Claude Code (`PreCompact` hooks), Cursor, Windsurf, and Hermes HTTP MCP setup.
 

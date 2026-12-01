@@ -10,6 +10,7 @@ use brainrust_core::{
     sanitize_vault_name, CallerContext, ChunkContext, InferenceLocality, Temperature, TrustTier,
     VaultKind, VerifierConfig,
 };
+use brainrust_ingest::{discover_mempalace_path, import_mempalace, MemPalaceImportOptions};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,6 +39,7 @@ pub fn web_ui_routes() -> Router<Arc<McpState>> {
         .route("/api/v1/breakglass/deny", post(breakglass_deny_handler))
         .route("/api/v1/breakglass/lock-now", post(breakglass_lock_now_handler))
         .route("/api/v1/settings", get(settings_get_handler).post(settings_post_handler))
+        .route("/api/v1/import-mempalace", post(import_mempalace_handler))
 }
 
 #[derive(Deserialize)]
@@ -769,4 +771,60 @@ async fn settings_post_handler(
         "restart_needed": restart_needed
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportMempalaceReq {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    cold: bool,
+}
+
+async fn import_mempalace_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportMempalaceReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let explicit = body
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let source = match discover_mempalace_path(explicit.as_deref(), None) {
+        Ok(p) => p,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let target_vault = match body.vault.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => state.active_vault_name().await,
+    };
+    let clean_vault = match sanitize_vault_name(&target_vault) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let v_arc = match state.get_or_open_vault(&clean_vault).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut guard = v_arc.lock().await;
+    let opts = MemPalaceImportOptions {
+        user_id: "local".to_string(),
+        agent_id: "web-gui-import".to_string(),
+        dry_run: body.dry_run,
+        default_cold: body.cold,
+    };
+    match import_mempalace(&mut guard, &source, &opts, &state.models).await {
+        Ok(stats) => Json(stats).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }

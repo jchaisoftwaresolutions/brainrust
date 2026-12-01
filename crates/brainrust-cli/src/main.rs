@@ -1,3 +1,4 @@
+mod hermes;
 mod installer;
 mod service;
 
@@ -9,7 +10,9 @@ use brainrust_core::{
     InferenceLocality, LogprobVerifier, MemoryModels, StagingTurn, Temperature, TrustTier, Vault,
     VaultInitMeta, VaultKind, VerifierConfig,
 };
-use brainrust_ingest::{ingest_path, IngestOptions};
+use brainrust_ingest::{
+    discover_mempalace_path, import_mempalace, ingest_path, IngestOptions, MemPalaceImportOptions,
+};
 use brainrust_mcp::{run_http, run_stdio, McpState};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -247,6 +250,44 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import drawers, Knowledge Graph triples, diary, or exports from an existing MemPalace install
+    ImportMempalace {
+        /// Explicit MemPalace directory (`~/.mempalace/palace` or `mempalace export` dir) or `.sqlite3` file
+        path: Option<PathBuf>,
+        /// Target BrainRust vault (defaults to 'personal')
+        #[arg(long, default_value = "personal")]
+        vault: String,
+        /// Optional Hermes home directory (defaults to $HERMES_HOME or ~/.hermes)
+        #[arg(long)]
+        hermes_home: Option<PathBuf>,
+        /// Preview counts and secret redactions without writing to the vault
+        #[arg(long)]
+        dry_run: bool,
+        /// Store imported drawers as permanent Cold Archive chunks instead of Hot memory
+        #[arg(long)]
+        cold: bool,
+    },
+    /// Configure Hermes Agent to use BrainRust (and optionally migrate an existing MemPalace store)
+    SetupHermes {
+        /// Optional Hermes home directory (defaults to $HERMES_HOME or ~/.hermes)
+        #[arg(long)]
+        hermes_home: Option<PathBuf>,
+        /// Explicit MemPalace directory/file to import before switching Hermes provider
+        #[arg(long)]
+        palace: Option<PathBuf>,
+        /// Target BrainRust vault for imported MemPalace notes and Hermes writes
+        #[arg(long, default_value = "personal")]
+        vault: String,
+        /// Skip MemPalace import and only install the Hermes integration
+        #[arg(long)]
+        skip_import: bool,
+        /// Use `mcp_servers.brainrust` in config.yaml instead of installing the MemoryProvider plugin
+        #[arg(long)]
+        mcp_only: bool,
+        /// Custom BrainRust Streamable HTTP MCP URL (e.g. http://192.168.1.50:8765/mcp for remote Hermes hosts)
+        #[arg(long)]
+        url: Option<String>,
+    },
     /// Stage a client lifecycle hook transcript (PreCompact / SessionEnd) with retry-loop pruning
     HookStage {
         /// Optional transcript file path (reads stdin if omitted)
@@ -387,6 +428,42 @@ async fn main() -> Result<()> {
             lock_now,
         } => cmd_unlock(&data_dir, req_id, &vault, minutes, single_use, allow_cloud, lock_now),
         Commands::InstallClients { dry_run } => cmd_install_clients(&data_dir, dry_run),
+        Commands::ImportMempalace {
+            path,
+            vault,
+            hermes_home,
+            dry_run,
+            cold,
+        } => {
+            cmd_import_mempalace(
+                &data_dir,
+                path.as_deref(),
+                &vault,
+                hermes_home.as_deref(),
+                dry_run,
+                cold,
+            )
+            .await
+        }
+        Commands::SetupHermes {
+            hermes_home,
+            palace,
+            vault,
+            skip_import,
+            mcp_only,
+            url,
+        } => {
+            cmd_setup_hermes(
+                &data_dir,
+                hermes_home.as_deref(),
+                palace.as_deref(),
+                &vault,
+                skip_import,
+                mcp_only,
+                url.as_deref(),
+            )
+            .await
+        }
         Commands::HookStage {
             file,
             vault,
@@ -1132,6 +1209,160 @@ fn cmd_recover(data_dir: &Path, words_arg: Option<String>, headless: bool) -> Re
     let key = recover_from_mnemonic(&phrase)?;
     let src = store_master_key(data_dir, &key, headless)?;
     println!("Recovered master key and stored via {src:?}.");
+    Ok(())
+}
+
+async fn cmd_import_mempalace(
+    data_dir: &Path,
+    explicit_path: Option<&Path>,
+    vault_name: &str,
+    hermes_home: Option<&Path>,
+    dry_run: bool,
+    cold: bool,
+) -> Result<()> {
+    let source = discover_mempalace_path(explicit_path, hermes_home)?;
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
+    let (master_key, _) = load_master_key(data_dir)?;
+    ensure_standard_vaults_sync(data_dir, &cfg, &master_key)?;
+    let models = MemoryModels::from_config(&cfg.embedder, &BrainRustConfig::models_dir(data_dir))?;
+
+    let clean_vault = sanitize_vault_name(vault_name)?;
+    let vault_path = BrainRustConfig::vault_path(data_dir, &clean_vault)?;
+    let meta = VaultInitMeta {
+        vault_name: clean_vault.clone(),
+        vault_kind: if cold {
+            VaultKind::ColdArchive
+        } else {
+            VaultKind::HotActive
+        },
+        local_inference_only: false,
+        embedding_model_id: cfg.embedder.model_id().to_string(),
+        vector_dims: cfg.embedder.vector_dims(),
+    };
+    let mut vault = Vault::open_or_create(&vault_path, &master_key, &meta)?;
+
+    let opts = MemPalaceImportOptions {
+        user_id: "local".to_string(),
+        agent_id: "mempalace-import".to_string(),
+        dry_run,
+        default_cold: cold,
+    };
+    let stats = import_mempalace(&mut vault, &source, &opts, &models).await?;
+
+    println!(
+        "MemPalace {} Report (target vault: `{}`):",
+        if stats.dry_run { "Dry-Run Preview" } else { "Import" },
+        clean_vault
+    );
+    println!("  Source path:          {}", stats.source_path);
+    println!(
+        "  Detected drawers:     {} chroma, {} sqlite_exact, {} markdown",
+        stats.chroma_drawers, stats.sqlite_exact_drawers, stats.markdown_drawers
+    );
+    println!(
+        "  Knowledge graph:      {} active triples, {} historical/ended triples",
+        stats.kg_active_triples, stats.kg_historical_triples
+    );
+    println!(
+        "  Diary & identity:     {} diary entries, {} identity profile(s)",
+        stats.diary_entries, stats.identity_records
+    );
+    println!(
+        "  Wings / Rooms:        {} wing(s) ({}), {} room(s)",
+        stats.wings.len(),
+        if stats.wings.is_empty() {
+            "none".to_string()
+        } else {
+            stats.wings.join(", ")
+        },
+        stats.rooms_count
+    );
+    println!(
+        "  Records to import:    {} (skipped existing/unchanged: {})",
+        stats.records_imported, stats.records_skipped_existing
+    );
+    println!("  Encrypted chunks:     {}", stats.chunks_created);
+    println!(
+        "  Secret gate:          {} inline redactions, {} raw password/key records skipped",
+        stats.secrets_redacted, stats.secrets_rejected
+    );
+    if let Some(tx) = &stats.tx_id {
+        println!("  Reversible ledger tx: {tx} (revert with `brainrust undo {tx} --vault {clean_vault}`)");
+    }
+    Ok(())
+}
+
+async fn cmd_setup_hermes(
+    data_dir: &Path,
+    hermes_home_arg: Option<&Path>,
+    palace_override: Option<&Path>,
+    vault_name: &str,
+    skip_import: bool,
+    mcp_only: bool,
+    url_override: Option<&str>,
+) -> Result<()> {
+    if !BrainRustConfig::config_path(data_dir).exists() || load_master_key(data_dir).is_err() {
+        cmd_setup(data_dir, true, false, false, false, false, None).await?;
+    } else {
+        let cfg = BrainRustConfig::load_or_default(data_dir)?;
+        let (master_key, _) = load_master_key(data_dir)?;
+        ensure_standard_vaults_sync(data_dir, &cfg, &master_key)?;
+    }
+
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
+    let hermes_home = hermes::resolve_hermes_home(hermes_home_arg)?;
+
+    if !skip_import {
+        match discover_mempalace_path(palace_override, Some(&hermes_home)) {
+            Ok(palace_path) => {
+                println!(
+                    "Found MemPalace store at {} — importing into `{vault_name}`...",
+                    palace_path.display()
+                );
+                cmd_import_mempalace(
+                    data_dir,
+                    Some(&palace_path),
+                    vault_name,
+                    Some(&hermes_home),
+                    false,
+                    false,
+                )
+                .await?;
+            }
+            Err(_) if palace_override.is_some() => {
+                anyhow::bail!(
+                    "Requested MemPalace path not found: {}",
+                    palace_override.unwrap().display()
+                );
+            }
+            Err(_) => {
+                println!("No existing MemPalace directory detected — skipping import.");
+            }
+        }
+    }
+
+    let mcp_url = url_override
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", cfg.http_port));
+    let out = hermes::install_hermes_integration(&hermes_home, &mcp_url, vault_name, mcp_only)?;
+
+    println!("\nHermes Agent Integration Installed:");
+    println!("  Hermes home:   {}", out.hermes_home.display());
+    println!("  Mode:          {}", out.mode);
+    println!("  MCP endpoint:  {}", out.mcp_url);
+    println!("  Config file:   {}", out.config_yaml.display());
+    if let Some(bak) = out.backup_yaml {
+        println!("  YAML backup:   {}", bak.display());
+    }
+    if !mcp_only {
+        println!("  Plugin folder: {}", out.plugin_dir.display());
+        println!("  Plugin config: {}", out.brainrust_json.display());
+    }
+    println!("\nNext steps:");
+    println!(
+        "  1. Ensure BrainRust background service is running: `brainrust service status` (or `brainrust service install --lan`)"
+    );
+    println!("  2. Restart Hermes (`hermes memory status` should list `brainrust` active).");
     Ok(())
 }
 

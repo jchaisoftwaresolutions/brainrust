@@ -11,6 +11,9 @@ pdf-extract = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 csv = { workspace = true }
+rusqlite = { workspace = true }
+regex = { workspace = true }
+dirs = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 chrono = { workspace = true }

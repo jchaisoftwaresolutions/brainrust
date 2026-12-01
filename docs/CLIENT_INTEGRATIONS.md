@@ -73,7 +73,16 @@ Paste into `.cursor/mcp.json`, `~/.cursor/mcp.json`, or your IDE's MCP config:
 
 ---
 
-## Hermes / Generic Streamable HTTP Clients
+## Hermes Agent (Native Plugin + MemPalace Migration)
+
+See **[Hermes Agent & MemPalace Migration Guide](HERMES_MIGRATION.md)** for full instructions, including:
+- One-command migration (`brainrust setup-hermes`) that imports `~/.mempalace` read-only and switches `memory.provider: mempalace` → `memory.provider: brainrust` (`integrations/hermes-plugin/`).
+- Split-host setups (`brainrust setup-hermes --skip-import --url http://<HOST_IP>:8765/mcp`).
+- Manual `mcp_servers.brainrust` Streamable HTTP YAML configuration (`--mcp-only`).
+
+---
+
+## Generic Streamable HTTP Clients
 
 Start BrainRust in service or HTTP mode:
 

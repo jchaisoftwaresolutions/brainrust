@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 brainrust-core = { path = "../brainrust-core" }
+brainrust-ingest = { path = "../brainrust-ingest" }
 tokio = { workspace = true }
 futures-core = { workspace = true }
 zeroize = { workspace = true }

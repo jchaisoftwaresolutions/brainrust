@@ -331,6 +331,23 @@
         </div>
         <button class="primary" style="margin-top:12px" onclick="saveSettings()">Save All Settings</button>
       </div>
+
+      <div class="card">
+        <h3>Migrate from MemPalace / Hermes</h3>
+        <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
+          Read-only import from <code>chroma.sqlite3</code>, <code>sqlite_exact.sqlite3</code>, <code>knowledge_graph.sqlite3</code>, <code>diary.jsonl</code>, or a <code>mempalace export</code> folder. Your existing MemPalace files are never modified, and every import logs one reversible ledger transaction.
+        </p>
+        <div class="row" style="margin-bottom:10px">
+          <input id="imp-mp-path" placeholder="Optional MemPalace path (leave blank to auto-detect ~/.mempalace/palace)" style="flex:1; min-width:260px" />
+          <select id="imp-mp-vault"></select>
+          <label style="font-size:0.84rem"><input type="checkbox" id="imp-mp-cold" /> Store as Cold Archive</label>
+        </div>
+        <div class="row">
+          <button onclick="runMempalaceImport(true)">Preview (Dry Run)</button>
+          <button class="ok" onclick="runMempalaceImport(false)">Import MemPalace Now</button>
+        </div>
+        <div id="imp-mp-result" class="chunk hidden" style="margin-top:12px"></div>
+      </div>
     </section>
   </div>
 </main>
@@ -385,7 +402,7 @@ function showTab(name, btn) {
 
 function populateVaultSelects() {
   const names = state.vaults.map(v => v.vault_name);
-  ['search-vault','stage-vault','corr-vault','history-vault','audit-vault','set-active-vault'].forEach(id => {
+  ['search-vault','stage-vault','corr-vault','history-vault','audit-vault','set-active-vault','imp-mp-vault'].forEach(id => {
     const sel = document.getElementById(id);
     if (!sel) return;
     const prev = sel.value;
@@ -755,6 +772,38 @@ function copyMcpUrl() {
     document.execCommand('copy');
   }
   toast('Copied MCP URL');
+}
+
+function escHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function runMempalaceImport(dryRun) {
+  const path = document.getElementById('imp-mp-path').value.trim() || null;
+  const vault = document.getElementById('imp-mp-vault').value || state.activeVault;
+  const cold = document.getElementById('imp-mp-cold').checked;
+  const box = document.getElementById('imp-mp-result');
+  box.classList.remove('hidden');
+  box.textContent = dryRun ? 'Scanning MemPalace store...' : 'Importing & encrypting MemPalace records...';
+  try {
+    const s = await api('/api/v1/import-mempalace', 'POST', { path, vault, dry_run: dryRun, cold });
+    const kind = s.dry_run ? 'Dry-Run Preview' : 'Import Complete';
+    box.innerHTML = `<strong>${kind}</strong> from <code>${escHtml(s.source_path)}</code><br/>
+      Drawers: ${s.chroma_drawers} chroma, ${s.sqlite_exact_drawers} sqlite_exact, ${s.markdown_drawers} markdown &bull;
+      Knowledge Graph: ${s.kg_active_triples} active, ${s.kg_historical_triples} ended &bull;
+      Diary/Identity: ${s.diary_entries}/${s.identity_records}<br/>
+      Records ${s.dry_run ? 'ready to import' : 'imported'}: <strong>${s.records_imported}</strong> (skipped existing: ${s.records_skipped_existing}, chunks: ${s.chunks_created}, redacted secrets: ${s.secrets_redacted}, rejected secrets: ${s.secrets_rejected})` +
+      (s.tx_id ? `<br/>Ledger Tx: <code>${s.tx_id}</code>` : '');
+    toast(dryRun ? 'MemPalace preview ready' : `Imported ${s.records_imported} MemPalace records`);
+    if (!dryRun) await refreshAll();
+  } catch (e) {
+    box.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
+    toast(e.message);
+  }
 }
 
 refreshAll();
