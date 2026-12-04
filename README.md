@@ -10,6 +10,8 @@ BrainRust replaces fragile cloud memory silos and noisy flat Markdown files with
 
 ## 60-Second Turnkey Setup
 
+> Both setup scripts automatically download the latest prebuilt release binary when available (no Rust installation required). Pass `-FromSource` (Windows) or `--from-source` (Linux/macOS) if you prefer compiling locally.
+
 ### Windows (PowerShell)
 ```powershell
 git clone https://github.com/jchaisoftwaresolutions/brainrust.git
@@ -83,10 +85,29 @@ This single command:
 
 ## Building from Source & Testing
 
+Requires **Rust / Cargo 1.89+**.
+
 ```bash
 cargo test --workspace
 cargo build --release --bin brainrust
 ```
+
+### Troubleshooting: "Cargo needs to be updated" / `Cargo.lock version 4` / `edition2024`
+`cargo update` only updates crate dependencies in `Cargo.lock` — it **does not** upgrade the `cargo` binary itself.
+
+1. Update Rust/Cargo via `rustup`:
+   ```bash
+   rustup update stable
+   rustup default stable
+   cargo --version
+   ```
+2. **Linux / Ubuntu / Debian / Mint note:** If `cargo --version` still prints an old distro version (e.g. `1.75` from `apt`), remove the OS package or ensure `rustup` comes first on `PATH`:
+   ```bash
+   sudo apt remove -y cargo rustc
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   source "$HOME/.cargo/env"
+   ```
+   Or skip compiling completely and use the prebuilt binary via `./scripts/setup.sh`!
 
 ## License
 

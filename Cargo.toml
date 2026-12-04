@@ -10,6 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "PolyForm-Small-Business-1.0.0"
 
 [workspace.dependencies]
@@ -27,7 +28,7 @@ hex = "0.4"
 rand = "0.8"
 bip39 = { version = "2.1", features = ["rand"] }
 zeroize = { version = "1.8", features = ["derive"] }
-keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
 candle-core = "0.8"
 candle-nn = "0.8"
 candle-transformers = "0.8"
