@@ -1,14 +1,16 @@
 mod hermes;
 mod installer;
 mod service;
+mod tty;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use brainrust_core::{
     download_default_models, evaluate_with_reranker_fallback, generate_new_master_key,
-    load_master_key, prune_retry_loops, recover_from_mnemonic, sanitize_vault_name,
-    store_master_key, BrainRustConfig, CallerContext, ChunkContext, EmbedderConfig,
-    InferenceLocality, LogprobVerifier, MemoryModels, StagingTurn, Temperature, TrustTier, Vault,
-    VaultInitMeta, VaultKind, VerifierConfig,
+    hash_breakglass_passphrase, load_master_key, prune_retry_loops, recover_from_mnemonic,
+    sanitize_vault_name, store_master_key, validate_ip_allowlist_entry,
+    verify_breakglass_passphrase, BrainRustConfig, CallerContext, ChunkContext, EmbedderConfig,
+    ExportFormat, InferenceLocality, LogprobVerifier, MemoryModels, StagingTurn, Temperature,
+    TrustTier, Vault, VaultInitMeta, VaultKind, VerifierConfig,
 };
 use brainrust_ingest::{
     discover_mempalace_path, import_mempalace, ingest_path, IngestOptions, MemPalaceImportOptions,
@@ -79,6 +81,15 @@ enum Commands {
         /// Custom HTTP port (default: 8765)
         #[arg(long)]
         port: Option<u16>,
+        /// Optional comma-separated IP/CIDR whitelist for HTTP/MCP access (loopback 127.0.0.1 is always permitted)
+        #[arg(long)]
+        allow_ips: Option<String>,
+        /// Generate and require an MCP Bearer token for HTTP/MCP requests
+        #[arg(long)]
+        require_auth: bool,
+        /// Do not prompt interactively for optional network whitelist or Break-Glass passphrase
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// Manage BrainRust background OS service (install, uninstall, start, stop, status)
     Service {
@@ -244,6 +255,27 @@ enum Commands {
         #[arg(long)]
         lock_now: bool,
     },
+    /// Configure or remove the Argon2id human passphrase protecting `brainrust unlock` and Web GUI Break-Glass approvals
+    SetBreakglassPassphrase {
+        /// Remove the configured Break-Glass passphrase (requires entering the current passphrase on TTY)
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Export decrypted memories, overrides, tombstones, and ledger as plain-text Markdown or JSONL for drift audits & Git backup
+    Export {
+        /// Destination directory (writes <out_dir>/<vault>/{active_hot,cold_archive,overrides,tombstones,mutation_ledger})
+        #[arg(default_value = "brainrust-export")]
+        out_dir: PathBuf,
+        /// Vault name to export, or 'all' (skips breakglass by default)
+        #[arg(long, default_value = "all")]
+        vault: String,
+        /// Output format: markdown | jsonl
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Explicitly include breakglass vault (requires interactive human passphrase/approval)
+        #[arg(long)]
+        include_breakglass: bool,
+    },
     /// Auto-register BrainRust stdio MCP into detected local AI clients (Claude Desktop, Claude Code, Cursor)
     InstallClients {
         /// Preview changes without modifying client configuration files
@@ -334,6 +366,9 @@ async fn main() -> Result<()> {
             skip_models,
             install_clients,
             port,
+            allow_ips,
+            require_auth,
+            non_interactive,
         } => {
             cmd_setup(
                 &data_dir,
@@ -343,6 +378,9 @@ async fn main() -> Result<()> {
                 skip_models,
                 install_clients,
                 port,
+                allow_ips,
+                require_auth,
+                non_interactive,
             )
             .await
         }
@@ -427,6 +465,15 @@ async fn main() -> Result<()> {
             allow_cloud,
             lock_now,
         } => cmd_unlock(&data_dir, req_id, &vault, minutes, single_use, allow_cloud, lock_now),
+        Commands::SetBreakglassPassphrase { clear } => {
+            cmd_set_breakglass_passphrase(&data_dir, clear)
+        }
+        Commands::Export {
+            out_dir,
+            vault,
+            format,
+            include_breakglass,
+        } => cmd_export(&data_dir, &out_dir, &vault, &format, include_breakglass),
         Commands::InstallClients { dry_run } => cmd_install_clients(&data_dir, dry_run),
         Commands::ImportMempalace {
             path,
@@ -499,6 +546,36 @@ fn ensure_standard_vaults_sync(
     Ok(())
 }
 
+fn parse_csv_allowlist(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(validate_ip_allowlist_entry(trimmed)?);
+    }
+    Ok(out)
+}
+
+fn interactive_prompt_new_passphrase(cfg: &mut BrainRustConfig) -> Result<bool> {
+    let p1 = tty::prompt_passphrase_tty("  New Break-Glass human passphrase (min 6 chars): ")?;
+    if p1.trim().is_empty() {
+        println!("  Skipped Break-Glass passphrase.");
+        return Ok(false);
+    }
+    if p1.chars().count() < 6 {
+        bail!("Break-Glass passphrase must be at least 6 characters.");
+    }
+    let p2 = tty::prompt_passphrase_tty("  Confirm Break-Glass human passphrase: ")?;
+    if *p1 != *p2 {
+        bail!("Passphrases did not match.");
+    }
+    cfg.breakglass_passphrase_hash = Some(hash_breakglass_passphrase(&p1)?);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_setup(
     data_dir: &Path,
     lan: bool,
@@ -507,6 +584,9 @@ async fn cmd_setup(
     skip_models: bool,
     run_install_clients: bool,
     port_override: Option<u16>,
+    allow_ips_arg: Option<String>,
+    require_auth: bool,
+    non_interactive: bool,
 ) -> Result<()> {
     let cfg_path = BrainRustConfig::config_path(data_dir);
     let already_init = cfg_path.exists() && load_master_key(data_dir).is_ok();
@@ -535,6 +615,52 @@ async fn cmd_setup(
     if let Some(p) = port_override {
         cfg.http_port = p;
     }
+
+    let mut minted_auth_token: Option<String> = None;
+    if let Some(ref csv_ips) = allow_ips_arg {
+        cfg.allowed_ips = parse_csv_allowlist(csv_ips)?;
+    }
+    if require_auth {
+        minted_auth_token = Some(cfg.ensure_auth_token());
+    }
+
+    if !non_interactive
+        && tty::is_interactive_terminal()
+        && allow_ips_arg.is_none()
+        && !require_auth
+        && cfg.allowed_ips.is_empty()
+        && cfg.auth_token.is_none()
+    {
+        println!("\nOptional Network & Shared-Machine Security (press Enter for frictionless default):");
+        println!("  [1] Open network access (default — easiest for Open WebUI / Docker / local homelab)");
+        println!("  [2] Restrict by IP / CIDR whitelist (loopback 127.0.0.1 is always permitted)");
+        println!("  [3] Require MCP Bearer token");
+        println!("  [4] Both IP / CIDR whitelist + MCP Bearer token");
+        let choice = tty::prompt_line("  Select [1-4, Enter=1]: ")?;
+        if choice == "2" || choice == "4" {
+            let raw_ips = tty::prompt_line(
+                "  Allowed IPs/CIDRs (comma-separated, e.g. 192.168.1.0/24, 172.16.0.0/12): ",
+            )?;
+            if !raw_ips.is_empty() {
+                cfg.allowed_ips = parse_csv_allowlist(&raw_ips)?;
+            }
+        }
+        if choice == "3" || choice == "4" {
+            minted_auth_token = Some(cfg.ensure_auth_token());
+        }
+
+        if !cfg.has_breakglass_passphrase() {
+            let ans = tty::prompt_line(
+                "  Set a Break-Glass human passphrase (recommended if bots share this machine)? [y/N]: ",
+            )?;
+            if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+                if interactive_prompt_new_passphrase(&mut cfg)? {
+                    println!("  Break-Glass Argon2id passphrase enabled.");
+                }
+            }
+        }
+    }
+
     cfg.save(data_dir)?;
 
     let (master_key, _) = load_master_key(data_dir)?;
@@ -561,6 +687,25 @@ async fn cmd_setup(
 
     println!("\nBrainRust Setup Summary:");
     println!("  Standard Vaults: `personal` (private), `shared` (team/public), `breakglass` (locked secrets)");
+    println!(
+        "  Network Access:  {}",
+        if cfg.allowed_ips.is_empty() {
+            "open (all reachable interfaces)".to_string()
+        } else {
+            format!("IP/CIDR allowlist [{}]", cfg.allowed_ips.join(", "))
+        }
+    );
+    if let Some(tok) = minted_auth_token.as_deref().or(cfg.auth_token.as_deref()) {
+        println!("  MCP Auth Token:  {tok}");
+    }
+    println!(
+        "  Break-Glass Passphrase: {}",
+        if cfg.has_breakglass_passphrase() {
+            "enabled (Argon2id TTY + Web GUI)"
+        } else {
+            "not set (run `brainrust set-breakglass-passphrase` anytime)"
+        }
+    );
     println!("  Web GUI & Settings: http://127.0.0.1:{}/?token={gui_token}", cfg.http_port);
     println!("  Open WebUI MCP URL: http://<HOST_IP>:{}/mcp", cfg.http_port);
     if !install_svc {
@@ -919,6 +1064,25 @@ fn cmd_status(data_dir: &Path) -> Result<()> {
     println!("  Active Vault: {}", cfg.active_vault);
     println!("  Embedder:     {:?}", cfg.embedder);
     println!("  HTTP Bind:    {}:{}", cfg.http_host, cfg.http_port);
+    println!(
+        "  HTTP Access:  {} (bearer_auth={})",
+        if cfg.allowed_ips.is_empty() {
+            "open".to_string()
+        } else {
+            format!("allowlist [{}]", cfg.allowed_ips.join(", "))
+        },
+        cfg.auth_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    );
+    println!(
+        "  Break-Glass Passphrase: {}",
+        if cfg.has_breakglass_passphrase() {
+            "enabled (Argon2id)"
+        } else {
+            "unset"
+        }
+    );
     println!("  Vaults ({}):", names.len());
 
     for name in names {
@@ -1080,6 +1244,7 @@ fn cmd_unlock(
     lock_now: bool,
 ) -> Result<()> {
     let clean = sanitize_vault_name(vault_name)?;
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
     let (master_key, _) = load_master_key(data_dir)?;
     let path = BrainRustConfig::vault_path(data_dir, &clean)?;
     let mut vault = Vault::open_existing(&path, &master_key)?;
@@ -1088,6 +1253,17 @@ fn cmd_unlock(
         let count = vault.revoke_all_breakglass_leases("cli")?;
         println!("Locked `{clean}` immediately (revoked {count} active lease(s)).");
         return Ok(());
+    }
+
+    if let Some(hash) = cfg
+        .breakglass_passphrase_hash
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let entered = tty::prompt_passphrase_tty("Break-Glass human passphrase: ")?;
+        if !verify_breakglass_passphrase(hash, &entered) {
+            bail!("Invalid Break-Glass human passphrase. Unlock denied.");
+        }
     }
 
     let lease = vault.approve_breakglass_request(
@@ -1104,6 +1280,155 @@ fn cmd_unlock(
         lease.allow_cloud_override,
         minutes.max(1)
     );
+    Ok(())
+}
+
+fn cmd_set_breakglass_passphrase(data_dir: &Path, clear: bool) -> Result<()> {
+    let mut cfg = BrainRustConfig::load_or_default(data_dir)?;
+    if let Some(existing) = cfg
+        .breakglass_passphrase_hash
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let cur = tty::prompt_passphrase_tty("Current Break-Glass human passphrase: ")?;
+        if !verify_breakglass_passphrase(existing, &cur) {
+            bail!("Current Break-Glass passphrase did not match.");
+        }
+    }
+
+    if clear {
+        cfg.breakglass_passphrase_hash = None;
+        cfg.save(data_dir)?;
+        println!("Removed Break-Glass human passphrase.");
+        return Ok(());
+    }
+
+    let p1 = tty::prompt_passphrase_tty("New Break-Glass human passphrase (min 6 chars): ")?;
+    if p1.chars().count() < 6 {
+        bail!("Break-Glass passphrase must be at least 6 characters.");
+    }
+    let p2 = tty::prompt_passphrase_tty("Confirm Break-Glass human passphrase: ")?;
+    if *p1 != *p2 {
+        bail!("Passphrases did not match.");
+    }
+    cfg.breakglass_passphrase_hash = Some(hash_breakglass_passphrase(&p1)?);
+    cfg.save(data_dir)?;
+    println!(
+        "Break-Glass Argon2id human passphrase saved. Both `brainrust unlock` (TTY) and Web GUI Break-Glass approvals now require it."
+    );
+    Ok(())
+}
+
+fn cmd_export(
+    data_dir: &Path,
+    out_dir: &Path,
+    vault_arg: &str,
+    format_arg: &str,
+    include_breakglass: bool,
+) -> Result<()> {
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
+    let (master_key, _) = load_master_key(data_dir)?;
+    let fmt = ExportFormat::from_str_lossy(format_arg);
+
+    let explicit_single = !vault_arg.trim().eq_ignore_ascii_case("all");
+    let names = if explicit_single {
+        vec![sanitize_vault_name(vault_arg)?]
+    } else {
+        discover_vault_names(data_dir)?
+    };
+
+    if names.is_empty() {
+        println!("No vaults found in {}.", data_dir.display());
+        return Ok(());
+    }
+
+    let caller = CallerContext {
+        user_id: "local".to_string(),
+        agent_id: "cli-export".to_string(),
+        inference_locality: InferenceLocality::Local,
+    };
+
+    let mut passphrase_verified = false;
+    let mut exported_any = false;
+
+    for name in names {
+        let path = BrainRustConfig::vault_path(data_dir, &name)?;
+        if !path.exists() {
+            if explicit_single {
+                bail!("Vault `{name}` does not exist at {}", path.display());
+            }
+            continue;
+        }
+        let mut vault = Vault::open_existing(&path, &master_key)?;
+        let is_bg = vault.meta().vault_kind == VaultKind::BreakGlass;
+
+        if is_bg && !include_breakglass && !explicit_single {
+            println!("  Skipping locked Break-Glass vault `{name}` (pass --include-breakglass to export).");
+            continue;
+        }
+
+        let mut minted_temp_lease = false;
+        if is_bg {
+            if let Some(hash) = cfg
+                .breakglass_passphrase_hash
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if !passphrase_verified {
+                    let entered = tty::prompt_passphrase_tty(
+                        "Break-Glass human passphrase for plain-text export: ",
+                    )?;
+                    if !verify_breakglass_passphrase(hash, &entered) {
+                        bail!("Invalid Break-Glass passphrase. Export aborted.");
+                    }
+                    passphrase_verified = true;
+                }
+            }
+            if !vault.has_valid_breakglass_lease()? {
+                if passphrase_verified {
+                    let _ = vault.approve_breakglass_request(None, 60, true, false, "cli-export")?;
+                    minted_temp_lease = true;
+                } else if tty::is_interactive_terminal() {
+                    let confirm = tty::prompt_line(&format!(
+                        "Export decrypted Break-Glass vault `{name}` to plain text? [y/N]: "
+                    ))?;
+                    if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+                        println!("  Skipped `{name}`.");
+                        continue;
+                    }
+                    let _ = vault.approve_breakglass_request(None, 60, true, false, "cli-export")?;
+                    minted_temp_lease = true;
+                } else {
+                    bail!(
+                        "Vault `{name}` is locked. Approve a Break-Glass lease first or run interactively on a TTY."
+                    );
+                }
+            }
+        }
+
+        let target_dir = out_dir.join(&name);
+        let res = vault.write_export_dir(&target_dir, fmt, is_bg, &caller);
+        if minted_temp_lease {
+            let _ = vault.revoke_all_breakglass_leases("cli-export");
+        }
+        let stats = res?;
+        exported_any = true;
+        println!(
+            "Exported `{}` ({}) -> {} [hot={}, cold={}, tombstones={}, overrides={}, mutations={}]",
+            stats.vault_name,
+            stats.format,
+            stats.out_dir,
+            stats.hot_count,
+            stats.cold_count,
+            stats.tombstone_count,
+            stats.override_count,
+            stats.mutation_count
+        );
+    }
+
+    if !exported_any {
+        println!("No vaults were exported.");
+    }
     Ok(())
 }
 
@@ -1302,7 +1627,10 @@ async fn cmd_setup_hermes(
     url_override: Option<&str>,
 ) -> Result<()> {
     if !BrainRustConfig::config_path(data_dir).exists() || load_master_key(data_dir).is_err() {
-        cmd_setup(data_dir, true, false, false, false, false, None).await?;
+        cmd_setup(
+            data_dir, true, false, false, false, false, None, None, false, true,
+        )
+        .await?;
     } else {
         let cfg = BrainRustConfig::load_or_default(data_dir)?;
         let (master_key, _) = load_master_key(data_dir)?;
@@ -1382,4 +1710,65 @@ fn discover_vault_names(data_dir: &Path) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn cli_setup_allowlist_export_and_non_tty_unlock_rejection() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("br_home");
+
+        cmd_setup(
+            &data_dir,
+            true,
+            false,
+            true, // headless keyfile so OS keychain isn't touched in unit tests
+            true, // skip_models
+            false,
+            Some(18765),
+            Some("192.168.1.0/24, 172.16.0.0/12".to_string()),
+            true,
+            true,
+        )
+        .await?;
+
+        let mut cfg = BrainRustConfig::load_or_default(&data_dir)?;
+        assert_eq!(cfg.allowed_ips, vec!["192.168.1.0/24", "172.16.0.0/12"]);
+        assert!(cfg.auth_token.is_some());
+
+        // Stage a note & export plain-text Markdown
+        cmd_stage(
+            &data_dir,
+            "Staging redis cluster runs on 10.20.0.5:6379.",
+            Some("shared".to_string()),
+            "infra",
+            "user_stated",
+            false,
+        )
+        .await?;
+
+        let exp_dir = dir.path().join("audit_export");
+        cmd_export(&data_dir, &exp_dir, "all", "markdown", false)?;
+        assert!(exp_dir.join("shared").join("active_hot.md").exists());
+        assert!(
+            !exp_dir.join("breakglass").exists(),
+            "breakglass must be skipped by default"
+        );
+
+        // Configure Break-Glass passphrase hash and verify non-TTY `cmd_unlock` fails closed
+        cfg.breakglass_passphrase_hash = Some(hash_breakglass_passphrase("correct-horse-99")?);
+        cfg.save(&data_dir)?;
+
+        let unlock_res = cmd_unlock(&data_dir, None, "breakglass", 5, true, false, false);
+        assert!(
+            unlock_res.is_err(),
+            "Non-interactive / non-TTY unlock must fail when passphrase is enabled"
+        );
+
+        Ok(())
+    }
 }

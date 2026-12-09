@@ -299,8 +299,8 @@ pub struct AuditLogEntry {
 /// Encrypted SQLite + FTS5 + sqlite-vec `.brvault` handle.
 pub struct Vault {
     path: PathBuf,
-    conn: Connection,
-    meta: VaultInitMeta,
+    pub(crate) conn: Connection,
+    pub(crate) meta: VaultInitMeta,
     allow_secrets: bool,
 }
 
@@ -596,7 +596,7 @@ impl Vault {
         Ok(())
     }
 
-    fn append_audit(&self, caller: &CallerContext, action: &str, details: &str) -> Result<()> {
+    pub(crate) fn append_audit(&self, caller: &CallerContext, action: &str, details: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO audit_log(timestamp, agent_id, user_id, action, inference_locality, details)
@@ -613,7 +613,7 @@ impl Vault {
         Ok(())
     }
 
-    fn record_ledger_entry(
+    pub(crate) fn record_ledger_entry(
         &self,
         action: &str,
         summary: &str,
@@ -1412,7 +1412,7 @@ impl Vault {
         self.tombstone_chunk_internal(chunk_id, reason, None)
     }
 
-    fn tombstone_chunk_internal(
+    pub(crate) fn tombstone_chunk_internal(
         &self,
         chunk_id: &str,
         reason: &str,
@@ -1470,7 +1470,7 @@ impl Vault {
         Ok(updated)
     }
 
-    fn snapshot_chunk_state(&self, chunk_id: &str) -> Result<Option<ChunkStateSnapshot>> {
+    pub(crate) fn snapshot_chunk_state(&self, chunk_id: &str) -> Result<Option<ChunkStateSnapshot>> {
         self.conn
             .query_row(
                 "SELECT chunk_id, trust_tier, temperature FROM chunks WHERE chunk_id = ?1",
@@ -1620,6 +1620,12 @@ impl Vault {
     }
 
     // --- Break-Glass Vault & Audit Log Management ---
+
+    /// Non-consuming check whether an active, unrevoked, unconsumed Break-Glass lease exists.
+    pub fn has_valid_breakglass_lease(&self) -> Result<bool> {
+        let now_epoch = Utc::now().timestamp();
+        Ok(self.find_active_breakglass_lease(None, now_epoch)?.is_some())
+    }
 
     fn find_active_breakglass_lease(
         &self,

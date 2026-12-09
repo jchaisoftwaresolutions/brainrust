@@ -14,6 +14,7 @@ param(
     [switch]$NoService,
     [switch]$SkipClients,
     [switch]$FromSource,
+    [switch]$NonInteractive,
     [int]$Port = 8765
 )
 
@@ -116,6 +117,7 @@ if (-not $LocalOnly) { $SetupArgs += "--lan" }
 if (-not $NoService) { $SetupArgs += "--service" }
 if ($SkipModels) { $SetupArgs += "--skip-models" }
 if (-not $SkipClients) { $SetupArgs += "--install-clients" }
+if ($NonInteractive) { $SetupArgs += "--non-interactive" }
 
 Write-Host "==> Running: brainrust $($SetupArgs -join ' ')" -ForegroundColor Cyan
 & $DestExe @SetupArgs

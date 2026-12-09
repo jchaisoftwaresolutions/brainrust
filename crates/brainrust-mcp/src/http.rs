@@ -3,8 +3,9 @@ use crate::state::McpState;
 use crate::web_ui::web_ui_routes;
 use anyhow::Result;
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -12,10 +13,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use brainrust_core::{CallerContext, InferenceLocality};
+use brainrust_core::{is_ip_allowed, CallerContext, InferenceLocality};
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
@@ -32,6 +33,10 @@ pub fn build_router(state: Arc<McpState>) -> Router {
                 .delete(mcp_delete_handler),
         )
         .merge(web_ui_routes())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            ip_allowlist_middleware,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -41,8 +46,38 @@ pub async fn run_http(state: Arc<McpState>, host: &str, port: u16) -> Result<()>
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("BrainRust Streamable HTTP MCP listening on http://{addr}/mcp");
     let app = build_router(state);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+async fn ip_allowlist_middleware(
+    State(state): State<Arc<McpState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let allowed = {
+        let cfg = state.config.read().await;
+        is_ip_allowed(peer_ip, &cfg.allowed_ips)
+    };
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("Peer IP {peer_ip} is not in BrainRust allowed_ips whitelist")
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn health_handler() -> impl IntoResponse {
@@ -674,5 +709,165 @@ mod tests {
         let help_text = help_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(help_text.contains("/?tab=breakglass"));
         assert!(help_text.contains("not a full password manager"));
+    }
+
+    #[tokio::test]
+    async fn v0_2_ip_allowlist_passphrase_graph_and_export() {
+        let dir = TempDir::new().unwrap();
+        let (key, _) = generate_new_master_key().unwrap();
+        let mut cfg = BrainRustConfig {
+            embedder: EmbedderConfig::DeterministicHash { vector_dims: 384 },
+            allowed_ips: vec!["192.168.1.0/24".to_string()],
+            ..Default::default()
+        };
+        let gui_tok = cfg.ensure_gui_token();
+        let models = Arc::new(MemoryModels::deterministic(384));
+        let state = Arc::new(McpState::new(dir.path().to_path_buf(), key, cfg, models).unwrap());
+        state.ensure_standard_vaults().await.unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Disallowed remote IP gets 403 Forbidden
+        let mut bad_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        bad_req
+            .extensions_mut()
+            .insert(ConnectInfo("203.0.113.42:55100".parse::<SocketAddr>().unwrap()));
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Allowed subnet IP gets 200 OK
+        let mut ok_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        ok_req
+            .extensions_mut()
+            .insert(ConnectInfo("192.168.1.55:55101".parse::<SocketAddr>().unwrap()));
+        let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 3. Configure Break-Glass Argon2id passphrase via /api/v1/settings and verify /api/v1/breakglass/approve enforces it
+        let set_pass_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/settings")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "new_breakglass_passphrase": "horse-battery-staple"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let set_pass_resp = app.clone().oneshot(set_pass_req).await.unwrap();
+        assert_eq!(set_pass_resp.status(), StatusCode::OK);
+
+        // Missing passphrase -> 403 Forbidden
+        let bg_no_pass = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/breakglass/approve")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({ "vault": "breakglass", "duration_secs": 120 })).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bg_no_pass).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Correct passphrase -> 200 OK
+        let bg_ok_pass = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/breakglass/approve")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "vault": "breakglass",
+                    "duration_secs": 120,
+                    "passphrase": "horse-battery-staple"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bg_ok_pass).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 4. Stage a note, query /api/v1/graph/personal, tombstone section, and run /api/v1/export
+        let _ = post_mcp(
+            &app,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "stage_note",
+                    "arguments": {
+                        "content": "Project Mercury uses port 7443 for telemetry.",
+                        "project": "mercury"
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let graph_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/graph/personal")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let graph_resp = app.clone().oneshot(graph_req).await.unwrap();
+        assert_eq!(graph_resp.status(), StatusCode::OK);
+        let graph_bytes = graph_resp.into_body().collect().await.unwrap().to_bytes();
+        let graph_json: Value = serde_json::from_slice(&graph_bytes).unwrap();
+        assert_eq!(graph_json["total_hot_chunks"], 1);
+        assert_eq!(graph_json["projects"][0]["project_id"], "mercury");
+
+        let sec_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/section-action")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "vault": "personal",
+                    "project_id": "mercury",
+                    "action": "tombstone_section"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let sec_resp = app.clone().oneshot(sec_req).await.unwrap();
+        assert_eq!(sec_resp.status(), StatusCode::OK);
+
+        let exp_dir = dir.path().join("web_export");
+        let exp_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/export")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "vault": "all",
+                    "format": "markdown",
+                    "out_dir": exp_dir.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let exp_resp = app.clone().oneshot(exp_req).await.unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        assert!(exp_dir.join("personal").join("tombstones.md").exists());
+        assert!(!exp_dir.join("breakglass").exists(), "all export must skip breakglass");
     }
 }

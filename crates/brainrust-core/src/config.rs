@@ -98,6 +98,13 @@ pub struct BrainRustConfig {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub gui_token: Option<String>,
+    /// Optional IP / CIDR allowlist (e.g. `["192.168.1.0/24", "172.16.0.0/12"]`).
+    /// Empty = open default. Loopback (`127.0.0.1`, `::1`) is always permitted.
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    /// Optional Argon2id human approval passphrase hash (`BRBG1:...`) required to unlock Break-Glass vaults.
+    #[serde(default)]
+    pub breakglass_passphrase_hash: Option<String>,
     #[serde(default)]
     pub headless_mode: bool,
     /// Allow explicit credential/password storage inside `BreakGlass` vaults (default: true).
@@ -129,6 +136,8 @@ impl Default for BrainRustConfig {
             http_port: default_http_port(),
             auth_token: None,
             gui_token: None,
+            allowed_ips: Vec::new(),
+            breakglass_passphrase_hash: None,
             headless_mode: false,
             allow_breakglass_secrets: true,
             embedder: EmbedderConfig::default(),
@@ -193,6 +202,23 @@ impl BrainRustConfig {
         fresh
     }
 
+    pub fn ensure_auth_token(&mut self) -> String {
+        if let Some(tok) = &self.auth_token {
+            if !tok.trim().is_empty() {
+                return tok.clone();
+            }
+        }
+        let fresh = format!("br_mcp_{}", uuid::Uuid::new_v4().simple());
+        self.auth_token = Some(fresh.clone());
+        fresh
+    }
+
+    pub fn has_breakglass_passphrase(&self) -> bool {
+        self.breakglass_passphrase_hash
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(data_dir)?;
         std::fs::create_dir_all(Self::vaults_dir(data_dir))?;
@@ -220,4 +246,130 @@ pub fn sanitize_vault_name(name: &str) -> Result<String> {
         );
     }
     Ok(trimmed.to_string())
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                std::net::IpAddr::V4(v4)
+            } else {
+                std::net::IpAddr::V6(v6)
+            }
+        }
+        v4 => v4,
+    }
+}
+
+/// Validate a single IP address or CIDR block entry (e.g. `192.168.1.50` or `192.168.1.0/24`).
+pub fn validate_ip_allowlist_entry(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("IP allowlist entry cannot be empty");
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let addr: std::net::IpAddr = ip_part
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid IP address in CIDR '{trimmed}'"))?;
+        let prefix: u8 = prefix_part
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid CIDR prefix length in '{trimmed}'"))?;
+        let max_prefix = match addr {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            anyhow::bail!("CIDR prefix /{prefix} exceeds maximum /{max_prefix} in '{trimmed}'");
+        }
+        Ok(format!("{}/{prefix}", ip_part.trim()))
+    } else {
+        let addr: std::net::IpAddr = trimmed
+            .parse()
+            .with_context(|| format!("Invalid IP address '{trimmed}'"))?;
+        Ok(addr.to_string())
+    }
+}
+
+/// Check whether `peer` is permitted by `allowlist`.
+/// Empty `allowlist` permits all peers; loopback (`127.0.0.1` / `::1`) is always permitted.
+pub fn is_ip_allowed(peer: std::net::IpAddr, allowlist: &[String]) -> bool {
+    let peer = normalize_ip(peer);
+    if peer.is_loopback() || allowlist.is_empty() {
+        return true;
+    }
+    for entry in allowlist {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let (Ok(net_ip), Ok(prefix)) = (
+                ip_part.trim().parse::<std::net::IpAddr>(),
+                prefix_part.trim().parse::<u8>(),
+            ) else {
+                continue;
+            };
+            match (peer, normalize_ip(net_ip)) {
+                (std::net::IpAddr::V4(p), std::net::IpAddr::V4(n)) if prefix <= 32 => {
+                    let mask = if prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    if (u32::from(p) & mask) == (u32::from(n) & mask) {
+                        return true;
+                    }
+                }
+                (std::net::IpAddr::V6(p), std::net::IpAddr::V6(n)) if prefix <= 128 => {
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    if (u128::from(p) & mask) == (u128::from(n) & mask) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Ok(exact) = trimmed.parse::<std::net::IpAddr>() {
+            if peer == normalize_ip(exact) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn ip_allowlist_supports_loopback_exact_cidr_and_ipv4_mapped_v6() {
+        let open: Vec<String> = Vec::new();
+        assert!(is_ip_allowed("203.0.113.9".parse().unwrap(), &open));
+
+        let rules = vec![
+            validate_ip_allowlist_entry("192.168.1.0/24").unwrap(),
+            validate_ip_allowlist_entry("10.42.0.5").unwrap(),
+        ];
+        // Loopback always allowed
+        assert!(is_ip_allowed("127.0.0.1".parse().unwrap(), &rules));
+        assert!(is_ip_allowed("::1".parse().unwrap(), &rules));
+        // CIDR match & IPv4-mapped IPv6 match
+        assert!(is_ip_allowed("192.168.1.99".parse().unwrap(), &rules));
+        let mapped: IpAddr = "::ffff:192.168.1.42".parse().unwrap();
+        assert!(is_ip_allowed(mapped, &rules));
+        // Exact match
+        assert!(is_ip_allowed("10.42.0.5".parse().unwrap(), &rules));
+        // Blocked outside range
+        assert!(!is_ip_allowed("192.168.2.1".parse().unwrap(), &rules));
+        assert!(!is_ip_allowed("203.0.113.10".parse().unwrap(), &rules));
+        // Invalid CIDR rejected
+        assert!(validate_ip_allowlist_entry("192.168.1.0/33").is_err());
+    }
 }

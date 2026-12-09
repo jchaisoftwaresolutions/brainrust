@@ -10,6 +10,7 @@ const KEYRING_SERVICE: &str = "brainrust";
 const KEYRING_USER: &str = "master_key_v1";
 const KEYFILE_NAME: &str = "master.key";
 const KEYFILE_ARGON_PREFIX: &str = "BRKEY1:";
+const BREAKGLASS_PASS_PREFIX: &str = "BRBG1:";
 
 /// Source from which the vault master key was loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +217,46 @@ fn derive_kek(passphrase: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
+/// Hash a human Break-Glass approval passphrase with Argon2id (19 MiB, 2 iterations) and a random 128-bit salt.
+pub fn hash_breakglass_passphrase(passphrase: &str) -> Result<String> {
+    if passphrase.trim().is_empty() {
+        anyhow::bail!("Break-Glass passphrase cannot be empty");
+    }
+    let mut salt = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let digest = derive_kek(passphrase, &salt)?;
+    Ok(format!(
+        "{BREAKGLASS_PASS_PREFIX}{}:{}",
+        hex::encode(salt),
+        hex::encode(&*digest)
+    ))
+}
+
+/// Verify a candidate Break-Glass approval passphrase against an Argon2id hash in constant time.
+pub fn verify_breakglass_passphrase(encoded: &str, candidate: &str) -> bool {
+    let Some(rest) = encoded.trim().strip_prefix(BREAKGLASS_PASS_PREFIX) else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let (Ok(salt), Ok(expected)) = (hex::decode(parts[0]), hex::decode(parts[1])) else {
+        return false;
+    };
+    if salt.len() != 16 || expected.len() != 32 {
+        return false;
+    }
+    let Ok(actual) = derive_kek(candidate, &salt) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[cfg(unix)]
 fn restrict_file_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -245,5 +286,14 @@ mod tests {
         let decoded = decrypt_keyfile_with_passphrase(rest, "correct-horse-battery").unwrap();
         assert_eq!(&*key, &*decoded);
         assert!(decrypt_keyfile_with_passphrase(rest, "wrong-pass").is_err());
+    }
+
+    #[test]
+    fn breakglass_passphrase_argon2id_round_trip() {
+        let hashed = hash_breakglass_passphrase("human-only-secret-42").unwrap();
+        assert!(hashed.starts_with(BREAKGLASS_PASS_PREFIX));
+        assert!(verify_breakglass_passphrase(&hashed, "human-only-secret-42"));
+        assert!(!verify_breakglass_passphrase(&hashed, "wrong-secret"));
+        assert!(!verify_breakglass_passphrase("corrupt", "human-only-secret-42"));
     }
 }

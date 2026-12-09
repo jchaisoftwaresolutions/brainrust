@@ -43,6 +43,17 @@
   .hidden { display: none !important; }
   .banner { border: 1px solid var(--warn); background: rgba(210,153,34,0.12); padding: 14px 16px; border-radius: 10px; margin-bottom: 16px; }
   .toast { position: fixed; bottom: 18px; right: 18px; background: var(--surface2); border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; font-size: 0.88rem; z-index: 99; }
+  .seg-group { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--bg); }
+  .seg-btn { border: none; border-right: 1px solid var(--border); border-radius: 0; padding: 7px 13px; background: transparent; color: var(--muted); font-size: 0.84rem; }
+  .seg-btn:last-child { border-right: none; }
+  .seg-btn.active { background: rgba(88,166,255,0.18); color: var(--text); }
+  .map-layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr); gap: 14px; align-items: start; }
+  @media (max-width: 880px) { .map-layout { grid-template-columns: 1fr; } }
+  .map-stage { background: #090d12; border: 1px solid var(--border); border-radius: 10px; padding: 8px; min-height: 450px; position: relative; }
+  .map-svg { width: 100%; height: auto; display: block; user-select: none; }
+  .map-node { cursor: pointer; transition: opacity 0.15s ease; }
+  .map-node:hover { opacity: 0.92; }
+  .inspector-list { max-height: 270px; overflow-y: auto; margin-top: 10px; padding-right: 4px; }
 </style>
 </head>
 <body>
@@ -72,6 +83,10 @@
   <div id="unlock-banner" class="banner hidden">
     <h3>Break-Glass Unlock Request</h3>
     <div id="unlock-details" style="margin-bottom:10px"></div>
+    <div id="unlock-banner-pass-wrap" class="row hidden" style="margin-bottom:10px">
+      <input id="unlock-banner-pass" type="password" placeholder="Enter Break-Glass human passphrase..." style="min-width:280px" />
+      <span class="pill warn">Passphrase Required</span>
+    </div>
     <div class="row">
       <button class="ok" onclick="approveActiveReq(true, 300, false)">Approve Single-Use (5m)</button>
       <button class="primary" onclick="approveActiveReq(false, 300, false)">Approve 5-Min Lease</button>
@@ -112,6 +127,7 @@
       <button class="tab active" onclick="showTab('vaults', this)">Vaults &amp; AI Access</button>
       <button class="tab" onclick="showTab('breakglass', this)">Break-Glass Vault</button>
       <button class="tab" onclick="showTab('search', this)">Search &amp; Add Notes</button>
+      <button class="tab" onclick="showTab('map', this)">Memory Map &amp; Cleanup</button>
       <button class="tab" onclick="showTab('history', this)">History &amp; Undo</button>
       <button class="tab" onclick="showTab('audit', this)">Audit Log</button>
       <button class="tab" onclick="showTab('settings', this)">Settings &amp; Quick Setup</button>
@@ -168,8 +184,12 @@
 
       <div class="card">
         <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <h2 style="margin:0">Break-Glass Requests &amp; Active Leases</h2>
           <div class="row">
+            <h2 style="margin:0">Break-Glass Requests &amp; Active Leases</h2>
+            <span id="bg-pass-status-pill" class="pill">Passphrase: unset</span>
+          </div>
+          <div class="row">
+            <input id="bg-tab-pass" type="password" class="hidden" placeholder="Break-Glass passphrase..." style="width:210px" />
             <button class="primary" onclick="approveDirectLease(300, false)">Mint 5m Lease</button>
             <button class="danger" onclick="lockAllNow()">Lock All Now</button>
           </div>
@@ -227,6 +247,41 @@
           <input id="corr-wrong" placeholder="Wrong claim (e.g. 192.168.1.40)" style="width:100%; margin-bottom:8px" />
           <input id="corr-right" placeholder="Corrected ground truth" style="width:100%; margin-bottom:8px" />
           <button class="warn" onclick="recordCorrection()">Apply Override</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-map" class="card hidden">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <div class="row">
+          <h2 style="margin:0">Visual Memory Map &amp; Section Cleanup</h2>
+          <select id="map-vault" onchange="loadMemoryMap()"></select>
+        </div>
+        <div class="row">
+          <div class="seg-group">
+            <button id="btn-view-graph" class="seg-btn active" onclick="setMapView('graph')">Clustered Node Graph</button>
+            <button id="btn-view-treemap" class="seg-btn" onclick="setMapView('treemap')">Proportional Treemap</button>
+          </div>
+          <label style="font-size:0.84rem"><input type="checkbox" id="map-show-tomb" checked onchange="renderMemoryMap()" /> Show Tombstoned</label>
+          <button class="danger" id="btn-purge-vault" onclick="purgeAllVaultTombstones()">Purge All Tombstones</button>
+        </div>
+      </div>
+      <div class="row" style="justify-content:space-between; margin-bottom:12px; font-size:0.83rem; color:var(--muted);">
+        <span>Click any <strong>Project</strong> or <strong>Source / Agent</strong> node to inspect, archive to Cold, or forget an entire section in one undoable transaction.</span>
+        <span class="row">
+          <span class="pill ok">Hot Active</span>
+          <span class="pill" style="color:var(--accent); border-color:rgba(88,166,255,0.45)">Cold Archive</span>
+          <span class="pill warn">Tombstoned</span>
+        </span>
+      </div>
+      <div class="map-layout">
+        <div class="map-stage" id="map-canvas-wrap"></div>
+        <div class="card" id="map-inspector" style="margin-bottom:0; background:var(--bg);">
+          <h3 id="insp-title" style="margin-bottom:6px">Vault Overview</h3>
+          <div id="insp-badges" class="row" style="margin-bottom:10px"></div>
+          <div id="insp-actions" class="row" style="margin-bottom:10px"></div>
+          <div id="insp-hint" style="font-size:0.82rem; color:var(--muted); margin-bottom:6px;"></div>
+          <div id="insp-chunks" class="inspector-list"></div>
         </div>
       </div>
     </section>
@@ -332,6 +387,68 @@
         <button class="primary" style="margin-top:12px" onclick="saveSettings()">Save All Settings</button>
       </div>
 
+      <div class="grid">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h3 style="margin:0">Network Access Restriction <span style="color:var(--muted); font-weight:400; font-size:0.82rem">(Opt-In)</span></h3>
+            <span id="set-net-pill" class="pill ok">Open (Default)</span>
+          </div>
+          <p style="color:var(--muted); font-size:0.83rem; margin:0 0 10px;">
+            Default is open for frictionless Open WebUI / Docker / homelab setups. Optionally restrict HTTP access by IP/CIDR allowlist and/or require an MCP Bearer token. Loopback (<code>127.0.0.1</code> / <code>::1</code>) is always permitted.
+          </p>
+          <label style="display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px;">Allowed IPs / CIDRs (comma-separated, leave blank for Open default)</label>
+          <div class="row" style="margin-bottom:10px">
+            <input id="set-allowed-ips" placeholder="e.g. 192.168.1.0/24, 172.16.0.0/12, 100.64.0.0/10" style="flex:1" />
+            <button class="primary" onclick="saveNetworkAllowlist()">Apply Allowlist</button>
+          </div>
+          <div class="row" style="justify-content:space-between;">
+            <span style="font-size:0.84rem">MCP Bearer Auth: <span id="set-auth-token-pill" class="pill">not required</span></span>
+            <div class="row">
+              <button onclick="rotateMcpAuthToken(true)">Generate Bearer Token</button>
+              <button id="btn-clear-auth-token" onclick="rotateMcpAuthToken(false)">Disable Token</button>
+            </div>
+          </div>
+          <div id="generated-auth-box" class="chunk hidden" style="margin-top:10px; border-color:var(--ok)"></div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <h3 style="margin:0">Break-Glass Human Passphrase</h3>
+            <span id="set-bg-pass-pill" class="pill">unset</span>
+          </div>
+          <p style="color:var(--muted); font-size:0.83rem; margin:0 0 10px;">
+            Recommended when multiple bots or users share one machine. Protects <code>brainrust unlock</code> (requiring an interactive non-echo TTY prompt) and Web GUI Break-Glass approvals with an Argon2id passphrase.
+          </p>
+          <div id="set-bg-cur-pass-wrap" class="hidden" style="margin-bottom:8px">
+            <input id="set-bg-cur-pass" type="password" placeholder="Current Break-Glass passphrase" style="width:100%" />
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <input id="set-bg-new-pass" type="password" placeholder="New Break-Glass passphrase (min 6 chars)" style="flex:1" />
+          </div>
+          <div class="row">
+            <button class="ok" onclick="saveBreakglassPassphrase(false)">Set / Update Passphrase</button>
+            <button class="danger" id="btn-clear-bg-pass" onclick="saveBreakglassPassphrase(true)">Remove Passphrase</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Plain-Text &amp; Git Drift-Audit Export</h3>
+        <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
+          Export active memories, cold archive, human overrides, tombstones, and the reversible mutation ledger into deterministic Markdown (<code>.md</code>) or <code>.jsonl</code> files sorted for clean weekly <code>git diff</code> audits. Locked Break-Glass vaults are skipped automatically.
+        </p>
+        <div class="row">
+          <select id="exp-vault"></select>
+          <select id="exp-format">
+            <option value="markdown">Markdown (.md — Git diff friendly)</option>
+            <option value="jsonl">JSONL (.jsonl — structured records)</option>
+          </select>
+          <input id="exp-out-dir" placeholder="Optional output directory (defaults to <data_dir>/exports)" style="flex:1; min-width:240px" />
+          <button class="primary" onclick="runAuditExport()">Export Plain-Text Snapshot</button>
+        </div>
+        <div id="exp-result" class="chunk hidden" style="margin-top:12px"></div>
+      </div>
+
       <div class="card">
         <h3>Migrate from MemPalace / Hermes</h3>
         <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
@@ -354,7 +471,16 @@
 <div id="toast" class="toast hidden"></div>
 
 <script>
-let state = { vaults: [], activeVault: 'personal', unlockReqId: null };
+let state = {
+  vaults: [],
+  activeVault: 'personal',
+  unlockReqId: null,
+  bgPassphraseRequired: false,
+  mapView: 'graph',
+  mapData: null,
+  mapSelectedProject: null,
+  mapSelectedSource: null
+};
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -389,11 +515,12 @@ async function submitToken() {
 }
 
 function showTab(name, btn) {
-  ['vaults','breakglass','search','history','audit','settings'].forEach(t => {
+  ['vaults','breakglass','search','map','history','audit','settings'].forEach(t => {
     document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
   });
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');
+  if (name === 'map') loadMemoryMap();
   if (name === 'history') loadHistory();
   if (name === 'audit') loadAudit();
   if (name === 'breakglass') loadBreakglass();
@@ -402,14 +529,15 @@ function showTab(name, btn) {
 
 function populateVaultSelects() {
   const names = state.vaults.map(v => v.vault_name);
-  ['search-vault','stage-vault','corr-vault','history-vault','audit-vault','set-active-vault','imp-mp-vault'].forEach(id => {
+  ['search-vault','stage-vault','corr-vault','map-vault','history-vault','audit-vault','set-active-vault','imp-mp-vault','exp-vault'].forEach(id => {
     const sel = document.getElementById(id);
     if (!sel) return;
     const prev = sel.value;
     sel.innerHTML = '';
-    if (id === 'search-vault') {
+    if (id === 'search-vault' || id === 'exp-vault') {
       const allOpt = document.createElement('option');
-      allOpt.value = 'all'; allOpt.textContent = 'all';
+      allOpt.value = 'all';
+      allOpt.textContent = id === 'exp-vault' ? 'all (skip breakglass)' : 'all';
       sel.appendChild(allOpt);
     }
     names.forEach(n => {
@@ -531,8 +659,19 @@ async function toggleEgress(name, local_only) {
 
 function checkUnlockPath() {
   const params = new URLSearchParams(window.location.search);
+  const urlView = params.get('view');
+  if (urlView === 'treemap' || urlView === 'graph') {
+    state.mapView = urlView;
+    document.getElementById('btn-view-graph')?.classList.toggle('active', urlView === 'graph');
+    document.getElementById('btn-view-treemap')?.classList.toggle('active', urlView === 'treemap');
+  }
+  const urlProj = params.get('project');
+  if (urlProj && !state._initialProjApplied) {
+    state._initialProjApplied = true;
+    state.mapSelectedProject = urlProj;
+  }
   const urlTab = params.get('tab');
-  const tabs = ['vaults','breakglass','search','history','audit','settings'];
+  const tabs = ['vaults','breakglass','search','map','history','audit','settings'];
   if (urlTab && tabs.includes(urlTab) && !state._initialTabApplied) {
     state._initialTabApplied = true;
     const btn = document.querySelectorAll('.tab')[tabs.indexOf(urlTab)];
@@ -555,6 +694,16 @@ function checkUnlockPath() {
 async function loadBreakglass() {
   const bg = await api('/api/v1/breakglass');
   window._bgReqs = bg.requests || [];
+  state.bgPassphraseRequired = !!bg.passphrase_required;
+  const pill = document.getElementById('bg-pass-status-pill');
+  if (pill) {
+    pill.textContent = state.bgPassphraseRequired ? 'Passphrase: required' : 'Passphrase: unset';
+    pill.className = 'pill ' + (state.bgPassphraseRequired ? 'ok' : '');
+  }
+  const tabPass = document.getElementById('bg-tab-pass');
+  if (tabPass) tabPass.classList.toggle('hidden', !state.bgPassphraseRequired);
+  const bannerPassWrap = document.getElementById('unlock-banner-pass-wrap');
+  if (bannerPassWrap) bannerPassWrap.classList.toggle('hidden', !state.bgPassphraseRequired);
   const rtb = document.getElementById('bg-reqs-tbody');
   rtb.innerHTML = '';
   (bg.requests || []).forEach(r => {
@@ -596,7 +745,26 @@ async function approveDirectLease(duration_secs, single_use) {
 }
 
 async function approveReq(req_id, vault, single_use, duration_secs, allow_cloud_override) {
-  const res = await api('/api/v1/breakglass/approve', 'POST', { req_id, vault, single_use, duration_secs, allow_cloud_override });
+  let passphrase = null;
+  if (state.bgPassphraseRequired) {
+    const pBanner = (document.getElementById('unlock-banner-pass')?.value || '').trim();
+    const pTab = (document.getElementById('bg-tab-pass')?.value || '').trim();
+    passphrase = pBanner || pTab || '';
+    if (!passphrase) {
+      toast('Enter your Break-Glass human passphrase first');
+      return;
+    }
+  }
+  const res = await api('/api/v1/breakglass/approve', 'POST', {
+    req_id,
+    vault,
+    single_use,
+    duration_secs,
+    allow_cloud_override,
+    passphrase
+  });
+  if (document.getElementById('unlock-banner-pass')) document.getElementById('unlock-banner-pass').value = '';
+  if (document.getElementById('bg-tab-pass')) document.getElementById('bg-tab-pass').value = '';
   toast('Approved lease ' + res.lease.lease_id);
   await loadBreakglass();
 }
@@ -743,6 +911,25 @@ async function loadSettings() {
   badge.className = 'pill ' + (v.has_api_key ? 'ok' : '');
   const connectHost = (s.http_host === '0.0.0.0') ? (location.hostname || 'localhost') : s.http_host;
   document.getElementById('mcp-connect-url').value = `http://${connectHost}:${s.http_port}/mcp`;
+
+  const ips = s.allowed_ips || [];
+  document.getElementById('set-allowed-ips').value = ips.join(', ');
+  const netPill = document.getElementById('set-net-pill');
+  const isRestricted = ips.length > 0 || !!s.has_auth_token;
+  netPill.textContent = isRestricted ? 'Restricted' : 'Open (Default)';
+  netPill.className = 'pill ' + (isRestricted ? 'warn' : 'ok');
+
+  const authPill = document.getElementById('set-auth-token-pill');
+  authPill.textContent = s.has_auth_token ? 'Bearer token active' : 'not required';
+  authPill.className = 'pill ' + (s.has_auth_token ? 'warn' : 'ok');
+  document.getElementById('btn-clear-auth-token').disabled = !s.has_auth_token;
+
+  const bgPassSet = !!s.breakglass_passphrase_set;
+  const bgPill = document.getElementById('set-bg-pass-pill');
+  bgPill.textContent = bgPassSet ? 'Argon2id active' : 'unset';
+  bgPill.className = 'pill ' + (bgPassSet ? 'ok' : '');
+  document.getElementById('set-bg-cur-pass-wrap').classList.toggle('hidden', !bgPassSet);
+  document.getElementById('btn-clear-bg-pass').disabled = !bgPassSet;
 }
 
 async function saveSettings() {
@@ -804,6 +991,396 @@ async function runMempalaceImport(dryRun) {
     box.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
     toast(e.message);
   }
+}
+
+async function saveNetworkAllowlist() {
+  const raw = document.getElementById('set-allowed-ips').value;
+  const allowed_ips = raw.split(',').map(s => s.trim()).filter(Boolean);
+  await api('/api/v1/settings', 'POST', { allowed_ips });
+  toast(allowed_ips.length ? 'IP/CIDR allowlist applied live' : 'Network access reset to Open (default)');
+  await loadSettings();
+}
+
+async function rotateMcpAuthToken(enable) {
+  const box = document.getElementById('generated-auth-box');
+  if (enable) {
+    const res = await api('/api/v1/settings', 'POST', { generate_auth_token: true });
+    if (res.generated_auth_token) {
+      box.classList.remove('hidden');
+      box.innerHTML = `<strong>New MCP Bearer Token (copy now):</strong><br/><code>${escHtml(res.generated_auth_token)}</code>`;
+    }
+    toast('Generated MCP Bearer token (applied live)');
+  } else {
+    await api('/api/v1/settings', 'POST', { clear_auth_token: true });
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    toast('MCP Bearer token disabled (open access)');
+  }
+  await loadSettings();
+}
+
+async function saveBreakglassPassphrase(clearIt) {
+  const cur = document.getElementById('set-bg-cur-pass').value;
+  const next = document.getElementById('set-bg-new-pass').value;
+  if (!clearIt && next.length < 6) {
+    toast('Passphrase must be at least 6 characters');
+    return;
+  }
+  const payload = clearIt
+    ? { current_breakglass_passphrase: cur, clear_breakglass_passphrase: true }
+    : { current_breakglass_passphrase: cur, new_breakglass_passphrase: next };
+  await api('/api/v1/settings', 'POST', payload);
+  document.getElementById('set-bg-cur-pass').value = '';
+  document.getElementById('set-bg-new-pass').value = '';
+  toast(clearIt ? 'Break-Glass passphrase removed' : 'Break-Glass Argon2id passphrase saved');
+  await loadBreakglass();
+  await loadSettings();
+}
+
+async function runAuditExport() {
+  const vault = document.getElementById('exp-vault').value || 'all';
+  const format = document.getElementById('exp-format').value || 'markdown';
+  const out_dir = document.getElementById('exp-out-dir').value.trim() || null;
+  const box = document.getElementById('exp-result');
+  box.classList.remove('hidden');
+  box.textContent = 'Exporting deterministic plain-text snapshot...';
+  try {
+    const res = await api('/api/v1/export', 'POST', { vault, format, out_dir });
+    const lines = (res.exports || []).map(e =>
+      `<li><code>${escHtml(e.vault_name)}</code> &rarr; <code>${escHtml(e.out_dir)}</code> (${e.hot_count} hot, ${e.cold_count} cold, ${e.tombstone_count} tombstones, ${e.override_count} overrides)</li>`
+    ).join('');
+    box.innerHTML = `<strong>Plain-Text Export Ready</strong> (<code>${escHtml(res.format)}</code>)<ul style="margin:6px 0 0; padding-left:18px">${lines || '<li>No non-Break-Glass vaults exported</li>'}</ul>`;
+    toast('Plain-text audit export written');
+  } catch (e) {
+    box.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
+    toast(e.message);
+  }
+}
+
+function setMapView(mode) {
+  state.mapView = mode;
+  document.getElementById('btn-view-graph').classList.toggle('active', mode === 'graph');
+  document.getElementById('btn-view-treemap').classList.toggle('active', mode === 'treemap');
+  renderMemoryMap();
+}
+
+async function loadMemoryMap() {
+  const vault = document.getElementById('map-vault').value || state.activeVault;
+  const data = await api('/api/v1/graph/' + encodeURIComponent(vault));
+  state.mapData = data;
+  if (state.mapSelectedProject && !(data.projects || []).some(p => p.project_id === state.mapSelectedProject)) {
+    state.mapSelectedProject = null;
+    state.mapSelectedSource = null;
+  }
+  renderMemoryMap();
+}
+
+function selectMapSection(projectId, sourceLabel) {
+  state.mapSelectedProject = projectId || null;
+  state.mapSelectedSource = sourceLabel || null;
+  renderMemoryMap();
+}
+
+function shortSourceLabel(lbl) {
+  if (!lbl) return '';
+  if (lbl.startsWith('agent:')) return lbl;
+  const parts = lbl.split(/[\\/]/);
+  const base = parts[parts.length - 1] || lbl;
+  return base.length > 20 ? '…' + base.slice(-19) : base;
+}
+
+function fmtKb(chars) {
+  if (!chars) return '0 B';
+  if (chars < 1024) return chars + ' chars';
+  return (chars / 1024).toFixed(1) + ' KB';
+}
+
+function visibleCount(node, showTomb) {
+  return (node.hot_chunks || 0) + (node.cold_chunks || 0) + (showTomb ? (node.tombstoned_chunks || 0) : 0);
+}
+
+function dominantColor(node, showTomb) {
+  const hot = node.hot_chunks || 0;
+  const cold = node.cold_chunks || 0;
+  const tomb = showTomb ? (node.tombstoned_chunks || 0) : 0;
+  if (hot === 0 && cold === 0 && tomb > 0) return { stroke: '#d29922', fill: 'rgba(210,153,34,0.20)', dash: '5,3' };
+  if (cold > hot) return { stroke: '#58a6ff', fill: 'rgba(88,166,255,0.20)', dash: '' };
+  return { stroke: '#3fb950', fill: 'rgba(63,185,80,0.20)', dash: '' };
+}
+
+function renderMemoryMap() {
+  const d = state.mapData;
+  const wrap = document.getElementById('map-canvas-wrap');
+  if (!d || !wrap) return;
+  const showTomb = document.getElementById('map-show-tomb').checked;
+  document.getElementById('btn-purge-vault').disabled = (d.total_tombstoned_chunks || 0) === 0;
+  document.getElementById('btn-purge-vault').textContent =
+    `Purge All Tombstones (${d.total_tombstoned_chunks || 0})`;
+
+  const projects = (d.projects || []).filter(p => visibleCount(p, showTomb) > 0 || (p.active_overrides || 0) > 0);
+  if (!projects.length) {
+    wrap.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:430px;color:var(--muted);text-align:center;padding:20px;">
+      <div><strong>No memory sections in <code>${escHtml(d.vault_name)}</code></strong><br/><span style="font-size:0.85rem">Stage notes, chat with an MCP-connected model, or import MemPalace to populate the map.</span></div>
+    </div>`;
+    renderMapInspector();
+    return;
+  }
+
+  if (state.mapView === 'treemap') {
+    wrap.innerHTML = buildTreemapSvg(d, projects, showTomb);
+  } else {
+    wrap.innerHTML = buildNodeGraphSvg(d, projects, showTomb);
+  }
+  renderMapInspector();
+}
+
+function buildNodeGraphSvg(d, projects, showTomb) {
+  const W = 760, H = 460, cx = W / 2, cy = H / 2;
+  const maxChars = Math.max(1, ...projects.map(p => p.total_chars || 1));
+  let edges = '';
+  let nodes = '';
+
+  const hubSelected = !state.mapSelectedProject;
+  nodes += `<g class="map-node" data-proj="" data-src="">
+    <circle cx="${cx}" cy="${cy}" r="42" fill="#161b22" stroke="${hubSelected ? '#e6edf3' : '#58a6ff'}" stroke-width="${hubSelected ? 3 : 2}" />
+    <text x="${cx}" y="${cy - 6}" text-anchor="middle" fill="#e6edf3" font-size="13" font-weight="700">${escHtml(d.vault_name)}</text>
+    <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#8b949e" font-size="10.5">${d.total_hot_chunks + d.total_cold_chunks} active • ${fmtKb(d.total_chars)}</text>
+  </g>`;
+
+  const n = projects.length;
+  const orbitRx = n === 1 ? 0 : Math.min(225, 130 + n * 14);
+  const orbitRy = n === 1 ? -115 : Math.min(148, 96 + n * 9);
+
+  projects.forEach((p, idx) => {
+    const angle = n === 1 ? -Math.PI / 2 : (-Math.PI / 2) + (2 * Math.PI * idx) / n;
+    const px = n === 1 ? cx : cx + orbitRx * Math.cos(angle);
+    const py = n === 1 ? cy - 110 : cy + orbitRy * Math.sin(angle);
+    const r = Math.round(25 + 22 * Math.sqrt((p.total_chars || 1) / maxChars));
+    const col = dominantColor(p, showTomb);
+    const isProjSel = state.mapSelectedProject === p.project_id && !state.mapSelectedSource;
+
+    edges += `<line x1="${cx}" y1="${cy}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="#30363d" stroke-width="1.8" />`;
+
+    const sources = (p.sources || []).filter(s => visibleCount(s, showTomb) > 0).slice(0, 6);
+    sources.forEach((s, sIdx) => {
+      const spread = Math.min(1.75, 0.78 * Math.max(1, sources.length - 1));
+      const sAngle = angle + (sources.length === 1 ? 0 : (-spread / 2 + (spread * sIdx) / (sources.length - 1)));
+      const dist = r + 58;
+      const sx = Math.max(58, Math.min(W - 58, px + dist * Math.cos(sAngle)));
+      const sy = Math.max(26, Math.min(H - 36, py + dist * Math.sin(sAngle)));
+      const sCol = dominantColor(s, showTomb);
+      const isSrcSel = state.mapSelectedProject === p.project_id && state.mapSelectedSource === s.source_label;
+      const shortSrc = shortSourceLabel(s.source_label);
+
+      edges += `<line x1="${px.toFixed(1)}" y1="${py.toFixed(1)}" x2="${sx.toFixed(1)}" y2="${sy.toFixed(1)}" stroke="#262c36" stroke-width="1.3" stroke-dasharray="${sCol.dash}" />`;
+      nodes += `<g class="map-node" data-proj="${escHtml(p.project_id)}" data-src="${escHtml(s.source_label)}">
+        <circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="15" fill="${sCol.fill}" stroke="${isSrcSel ? '#ffffff' : sCol.stroke}" stroke-width="${isSrcSel ? 2.6 : 1.5}" stroke-dasharray="${sCol.dash}" />
+        <text x="${sx.toFixed(1)}" y="${(sy + 3.5).toFixed(1)}" text-anchor="middle" fill="#e6edf3" font-size="9.5" font-weight="600">${visibleCount(s, showTomb)}</text>
+        <text x="${sx.toFixed(1)}" y="${(sy + 27).toFixed(1)}" text-anchor="middle" fill="#8b949e" font-size="9.5">${escHtml(shortSrc)}</text>
+      </g>`;
+    });
+
+    const shortProj = p.project_id.length > 16 ? p.project_id.slice(0, 15) + '…' : p.project_id;
+    nodes += `<g class="map-node" data-proj="${escHtml(p.project_id)}" data-src="">
+      <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${r}" fill="#121820" stroke="${isProjSel ? '#ffffff' : col.stroke}" stroke-width="${isProjSel ? 3.2 : 2.2}" stroke-dasharray="${col.dash}" />
+      <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${Math.max(8, r - 4)}" fill="${col.fill}" />
+      <text x="${px.toFixed(1)}" y="${(py - 2).toFixed(1)}" text-anchor="middle" fill="#e6edf3" font-size="11.5" font-weight="700">${escHtml(shortProj)}</text>
+      <text x="${px.toFixed(1)}" y="${(py + 12).toFixed(1)}" text-anchor="middle" fill="#c9d1d9" font-size="9.5">${visibleCount(p, showTomb)} ch • ${fmtKb(p.total_chars)}</text>
+    </g>`;
+  });
+
+  setTimeout(bindMapSvgClicks, 0);
+  return `<svg class="map-svg" viewBox="0 0 ${W} ${H}">${edges}${nodes}</svg>`;
+}
+
+function splitTreemap(items, x, y, w, h) {
+  if (!items.length || w <= 2 || h <= 2) return [];
+  if (items.length === 1) return [{ item: items[0], x, y, w, h }];
+  const total = items.reduce((acc, it) => acc + it.weight, 0) || 1;
+  let acc = 0, splitIdx = 0;
+  for (let i = 0; i < items.length - 1; i++) {
+    acc += items[i].weight;
+    splitIdx = i + 1;
+    if (acc >= total / 2) break;
+  }
+  const left = items.slice(0, splitIdx);
+  const right = items.slice(splitIdx);
+  const ratio = (left.reduce((s, it) => s + it.weight, 0) || 1) / total;
+  if (w >= h) {
+    const lw = w * ratio;
+    return [...splitTreemap(left, x, y, lw, h), ...splitTreemap(right, x + lw, y, w - lw, h)];
+  } else {
+    const lh = h * ratio;
+    return [...splitTreemap(left, x, y, w, lh), ...splitTreemap(right, x, y + lh, w, h - lh)];
+  }
+}
+
+function buildTreemapSvg(d, projects, showTomb) {
+  const W = 760, H = 460;
+  const weighted = projects.map(p => ({ p, weight: Math.max(60, p.total_chars || 60) }));
+  const rects = splitTreemap(weighted, 6, 6, W - 12, H - 12);
+  let svg = '';
+
+  rects.forEach(box => {
+    const p = box.item.p;
+    const bx = box.x + 3, by = box.y + 3, bw = Math.max(12, box.w - 6), bh = Math.max(12, box.h - 6);
+    const isProjSel = state.mapSelectedProject === p.project_id && !state.mapSelectedSource;
+    const pCol = dominantColor(p, showTomb);
+    const headerH = Math.min(24, bh * 0.35);
+
+    svg += `<g class="map-node" data-proj="${escHtml(p.project_id)}" data-src="">
+      <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="6" fill="#121820" stroke="${isProjSel ? '#ffffff' : pCol.stroke}" stroke-width="${isProjSel ? 2.8 : 1.5}" />
+    </g>`;
+
+    if (bw > 55 && bh > 26) {
+      const label = `${p.project_id} (${visibleCount(p, showTomb)} • ${fmtKb(p.total_chars)})`;
+      const maxChars = Math.max(6, Math.floor((bw - 12) / 6.6));
+      const clipped = label.length > maxChars ? label.slice(0, maxChars - 1) + '…' : label;
+      svg += `<g class="map-node" data-proj="${escHtml(p.project_id)}" data-src="">
+        <text x="${(bx + 8).toFixed(1)}" y="${(by + 16).toFixed(1)}" fill="#e6edf3" font-size="11" font-weight="700">${escHtml(clipped)}</text>
+      </g>`;
+    }
+
+    const sources = (p.sources || []).filter(s => visibleCount(s, showTomb) > 0);
+    if (sources.length && bh > headerH + 18 && bw > 36) {
+      const sWeighted = sources.map(s => ({ s, weight: Math.max(40, s.total_chars || 40) }));
+      const sRects = splitTreemap(sWeighted, bx + 4, by + headerH + 2, bw - 8, bh - headerH - 6);
+      sRects.forEach(sb => {
+        const s = sb.item.s;
+        const sx = sb.x + 2, sy = sb.y + 2, sw = Math.max(6, sb.w - 4), sh = Math.max(6, sb.h - 4);
+        const sCol = dominantColor(s, showTomb);
+        const isSrcSel = state.mapSelectedProject === p.project_id && state.mapSelectedSource === s.source_label;
+        svg += `<g class="map-node" data-proj="${escHtml(p.project_id)}" data-src="${escHtml(s.source_label)}">
+          <rect x="${sx.toFixed(1)}" y="${sy.toFixed(1)}" width="${sw.toFixed(1)}" height="${sh.toFixed(1)}" rx="4" fill="${sCol.fill}" stroke="${isSrcSel ? '#ffffff' : sCol.stroke}" stroke-width="${isSrcSel ? 2.4 : 1.1}" stroke-dasharray="${sCol.dash}" />`;
+        if (sw > 54 && sh > 26) {
+          const maxC = Math.max(5, Math.floor((sw - 10) / 6.2));
+          const cleanLbl = shortSourceLabel(s.source_label);
+          const sTitle = cleanLbl.length > maxC ? '…' + cleanLbl.slice(-(maxC - 1)) : cleanLbl;
+          svg += `<text x="${(sx + 6).toFixed(1)}" y="${(sy + 15).toFixed(1)}" fill="#e6edf3" font-size="10.5" font-weight="600">${escHtml(sTitle)}</text>`;
+          if (sh > 40) {
+            svg += `<text x="${(sx + 6).toFixed(1)}" y="${(sy + 29).toFixed(1)}" fill="#c9d1d9" font-size="9.5">${s.hot_chunks} hot • ${s.cold_chunks} cold${showTomb && s.tombstoned_chunks ? ` • ${s.tombstoned_chunks} tomb` : ''}</text>`;
+          }
+        }
+        svg += `</g>`;
+      });
+    }
+  });
+
+  setTimeout(bindMapSvgClicks, 0);
+  return `<svg class="map-svg" viewBox="0 0 ${W} ${H}">${svg}</svg>`;
+}
+
+function bindMapSvgClicks() {
+  document.querySelectorAll('#map-canvas-wrap .map-node').forEach(el => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      const proj = el.getAttribute('data-proj') || null;
+      const src = el.getAttribute('data-src') || null;
+      selectMapSection(proj, src);
+    };
+  });
+}
+
+function renderMapInspector() {
+  const d = state.mapData;
+  const titleEl = document.getElementById('insp-title');
+  const badgesEl = document.getElementById('insp-badges');
+  const actionsEl = document.getElementById('insp-actions');
+  const hintEl = document.getElementById('insp-hint');
+  const chunksEl = document.getElementById('insp-chunks');
+  if (!d) return;
+
+  const showTomb = document.getElementById('map-show-tomb').checked;
+  const proj = state.mapSelectedProject
+    ? (d.projects || []).find(p => p.project_id === state.mapSelectedProject)
+    : null;
+  const src = (proj && state.mapSelectedSource)
+    ? (proj.sources || []).find(s => s.source_label === state.mapSelectedSource)
+    : null;
+
+  if (!proj) {
+    titleEl.innerHTML = `Vault: <code>${escHtml(d.vault_name)}</code>`;
+    badgesEl.innerHTML = `
+      <span class="pill ok">${d.total_hot_chunks} hot</span>
+      <span class="pill" style="color:var(--accent)">${d.total_cold_chunks} cold</span>
+      <span class="pill warn">${d.total_tombstoned_chunks} tombstoned</span>
+      <span class="pill">${fmtKb(d.total_chars)}</span>`;
+    actionsEl.innerHTML = '';
+    hintEl.textContent = `Click any Project (${(d.projects || []).length}) or Source node on the left to archive, forget, or purge that section.`;
+    chunksEl.innerHTML = (d.projects || []).map(p => `
+      <div class="chunk" style="cursor:pointer; margin-top:8px" onclick="selectMapSection('${escHtml(p.project_id)}', null)">
+        <div class="chunk-head"><span>project: <strong>${escHtml(p.project_id)}</strong></span><span>${fmtKb(p.total_chars)}</span></div>
+        <div style="font-size:0.82rem; color:var(--muted)">${p.hot_chunks} hot &bull; ${p.cold_chunks} cold &bull; ${p.tombstoned_chunks} tombstoned &bull; ${(p.sources || []).length} source(s)</div>
+      </div>`).join('');
+    return;
+  }
+
+  const hot = src ? src.hot_chunks : proj.hot_chunks;
+  const cold = src ? src.cold_chunks : proj.cold_chunks;
+  const tomb = src ? src.tombstoned_chunks : proj.tombstoned_chunks;
+  const chars = src ? src.total_chars : proj.total_chars;
+  const activeTotal = hot + cold;
+
+  titleEl.innerHTML = src
+    ? `Project <code>${escHtml(proj.project_id)}</code> &rarr; <code>${escHtml(src.source_label)}</code>`
+    : `Project: <code>${escHtml(proj.project_id)}</code>`;
+  badgesEl.innerHTML = `
+    <span class="pill ok">${hot} hot</span>
+    <span class="pill" style="color:var(--accent)">${cold} cold</span>
+    <span class="pill warn">${tomb} tombstoned</span>
+    <span class="pill">${fmtKb(chars)}</span>
+    <button onclick="selectMapSection(null, null)" style="padding:3px 8px; font-size:0.76rem">Back to Vault</button>`;
+
+  actionsEl.innerHTML = `
+    <button class="warn" ${activeTotal === 0 ? 'disabled' : ''} onclick="runSectionAction('tombstone_section')">Forget Section (${activeTotal})</button>
+    <button class="primary" ${hot === 0 ? 'disabled' : ''} onclick="runSectionAction('archive_section')">Move Hot &rarr; Cold (${hot})</button>
+    <button class="danger" ${tomb === 0 ? 'disabled' : ''} onclick="runSectionAction('purge_tombstoned')">Purge Tombstones (${tomb})</button>`;
+  hintEl.textContent = 'Forget Section & Move Hot → Cold log a single undoable transaction in History & Undo.';
+
+  const samples = (proj.sample_chunks || []).filter(c =>
+    (!src || c.source_label === src.source_label) && (showTomb || !c.tombstoned)
+  );
+  chunksEl.innerHTML = samples.map(c => `
+    <div class="chunk" style="margin-top:8px; ${c.tombstoned ? 'opacity:0.68; border-style:dashed;' : ''}">
+      <div class="chunk-head">
+        <span>${escHtml(c.chunk_id)} | ${c.tombstoned ? 'TOMBSTONED' : escHtml(c.temperature)} | ${fmtKb(c.char_len)}</span>
+        ${c.tombstoned ? '' : `<button class="danger" style="padding:2px 7px; font-size:0.75rem" onclick="forgetSingleFromMap('${escHtml(c.chunk_id)}')">Forget</button>`}
+      </div>
+      <div style="font-size:0.83rem">${escHtml(c.preview)}</div>
+    </div>`).join('') || '<p style="color:var(--muted); font-size:0.84rem">No chunks match current filter.</p>';
+}
+
+async function forgetSingleFromMap(chunkId) {
+  const vault = document.getElementById('map-vault').value || state.activeVault;
+  await api('/api/v1/chunk-action', 'POST', { vault, action: 'forget', chunk_id: chunkId });
+  toast('Tombstoned ' + chunkId + ' (undoable in History & Undo)');
+  await refreshAll();
+  await loadMemoryMap();
+}
+
+async function runSectionAction(action) {
+  const vault = document.getElementById('map-vault').value || state.activeVault;
+  const project_id = state.mapSelectedProject;
+  const source_filter = state.mapSelectedSource || null;
+  if (!project_id) return;
+  if (action === 'purge_tombstoned') {
+    if (!confirm('Permanently delete tombstoned records in this section and compact the database? This cannot be undone.')) return;
+  }
+  const res = await api('/api/v1/section-action', 'POST', { vault, project_id, source_filter, action });
+  toast(`${res.action}: ${res.affected_chunks} chunk(s)` + (res.tx_id ? ` (undo tx ${res.tx_id})` : ' (purged & vacuumed)'));
+  await refreshAll();
+  await loadMemoryMap();
+}
+
+async function purgeAllVaultTombstones() {
+  const vault = document.getElementById('map-vault').value || state.activeVault;
+  const count = state.mapData?.total_tombstoned_chunks || 0;
+  if (!count) return;
+  if (!confirm(`Permanently purge all ${count} tombstoned chunk(s) in '${vault}' and reclaim disk space? This cannot be undone.`)) return;
+  const res = await api('/api/v1/section-action', 'POST', { vault, project_id: '*', source_filter: null, action: 'purge_tombstoned' });
+  toast(`Purged ${res.affected_chunks} tombstoned chunk(s) from ${vault}`);
+  await refreshAll();
+  await loadMemoryMap();
 }
 
 refreshAll();

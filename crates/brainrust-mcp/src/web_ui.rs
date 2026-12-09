@@ -7,8 +7,9 @@ use axum::{
     Json, Router,
 };
 use brainrust_core::{
-    sanitize_vault_name, CallerContext, ChunkContext, InferenceLocality, Temperature, TrustTier,
-    VaultKind, VerifierConfig,
+    hash_breakglass_passphrase, sanitize_vault_name, validate_ip_allowlist_entry,
+    verify_breakglass_passphrase, CallerContext, ChunkContext, ExportFormat, InferenceLocality,
+    SectionAction, Temperature, TrustTier, VaultKind, VerifierConfig,
 };
 use brainrust_ingest::{discover_mempalace_path, import_mempalace, MemPalaceImportOptions};
 use chrono::Utc;
@@ -40,6 +41,9 @@ pub fn web_ui_routes() -> Router<Arc<McpState>> {
         .route("/api/v1/breakglass/lock-now", post(breakglass_lock_now_handler))
         .route("/api/v1/settings", get(settings_get_handler).post(settings_post_handler))
         .route("/api/v1/import-mempalace", post(import_mempalace_handler))
+        .route("/api/v1/graph/{vault}", get(graph_handler))
+        .route("/api/v1/section-action", post(section_action_handler))
+        .route("/api/v1/export", post(export_handler))
 }
 
 #[derive(Deserialize)]
@@ -507,7 +511,13 @@ async fn breakglass_list_handler(
             }
         }
     }
-    Json(json!({ "requests": requests, "leases": leases })).into_response()
+    let passphrase_required = state.config.read().await.has_breakglass_passphrase();
+    Json(json!({
+        "requests": requests,
+        "leases": leases,
+        "passphrase_required": passphrase_required
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -521,6 +531,8 @@ struct BgApproveReq {
     single_use: bool,
     #[serde(default)]
     allow_cloud_override: bool,
+    #[serde(default)]
+    passphrase: Option<String>,
 }
 
 fn default_duration() -> i64 {
@@ -534,6 +546,22 @@ async fn breakglass_approve_handler(
 ) -> Response {
     if !is_gui_authorized(&state, &headers).await {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    {
+        let cfg = state.config.read().await;
+        if let Some(hash) = cfg
+            .breakglass_passphrase_hash
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let candidate = body.passphrase.as_deref().unwrap_or("");
+            if candidate.is_empty() || !verify_breakglass_passphrase(hash, candidate) {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "Break-Glass human passphrase required or invalid",
+                );
+            }
+        }
     }
     let vault_name = body
         .vault
@@ -619,6 +647,7 @@ async fn settings_get_handler(
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     let cfg = state.config.read().await.clone();
+    let breakglass_passphrase_set = cfg.has_breakglass_passphrase();
     let v = cfg.verifier.unwrap_or(VerifierConfig {
         enabled: false,
         chat_completions_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -649,6 +678,8 @@ async fn settings_get_handler(
         "allow_breakglass_secrets": cfg.allow_breakglass_secrets,
         "headless_mode": cfg.headless_mode,
         "has_auth_token": has_auth_token,
+        "allowed_ips": cfg.allowed_ips,
+        "breakglass_passphrase_set": breakglass_passphrase_set,
         "verifier": {
             "enabled": v.enabled,
             "base_url": v.chat_completions_url,
@@ -670,6 +701,18 @@ struct SettingsPatchReq {
     http_port: Option<u16>,
     #[serde(default)]
     allow_breakglass_secrets: Option<bool>,
+    #[serde(default)]
+    allowed_ips: Option<Vec<String>>,
+    #[serde(default)]
+    generate_auth_token: Option<bool>,
+    #[serde(default)]
+    clear_auth_token: Option<bool>,
+    #[serde(default)]
+    current_breakglass_passphrase: Option<String>,
+    #[serde(default)]
+    new_breakglass_passphrase: Option<String>,
+    #[serde(default)]
+    clear_breakglass_passphrase: Option<bool>,
     #[serde(default)]
     verifier_enabled: Option<bool>,
     #[serde(default)]
@@ -700,6 +743,22 @@ async fn settings_post_handler(
         }
     }
 
+    let mut validated_ips: Option<Vec<String>> = None;
+    if let Some(raw_ips) = &body.allowed_ips {
+        let mut clean_list = Vec::new();
+        for entry in raw_ips {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match validate_ip_allowlist_entry(trimmed) {
+                Ok(norm) => clean_list.push(norm),
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        validated_ips = Some(clean_list);
+    }
+
     if let Some(allow_secrets) = body.allow_breakglass_secrets {
         if let Err(e) = state.set_breakglass_secrets(allow_secrets).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -707,8 +766,63 @@ async fn settings_post_handler(
     }
 
     let mut restart_needed = false;
+    let mut generated_auth_token: Option<String> = None;
     {
         let mut cfg = state.config.write().await;
+
+        let wants_pass_change = body
+            .new_breakglass_passphrase
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || body.clear_breakglass_passphrase == Some(true);
+
+        if wants_pass_change {
+            if let Some(existing_hash) = cfg
+                .breakglass_passphrase_hash
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let cur = body
+                    .current_breakglass_passphrase
+                    .as_deref()
+                    .unwrap_or("");
+                if cur.is_empty() || !verify_breakglass_passphrase(existing_hash, cur) {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        "Current Break-Glass passphrase is required to change or remove it",
+                    );
+                }
+            }
+            if body.clear_breakglass_passphrase == Some(true) {
+                cfg.breakglass_passphrase_hash = None;
+            } else if let Some(new_pass) = body
+                .new_breakglass_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                if new_pass.chars().count() < 6 {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "Break-Glass passphrase must be at least 6 characters",
+                    );
+                }
+                match hash_breakglass_passphrase(new_pass) {
+                    Ok(hashed) => cfg.breakglass_passphrase_hash = Some(hashed),
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+        }
+
+        if let Some(ips) = validated_ips {
+            cfg.allowed_ips = ips;
+        }
+        if body.clear_auth_token == Some(true) {
+            cfg.auth_token = None;
+        } else if body.generate_auth_token == Some(true) {
+            cfg.auth_token = None;
+            generated_auth_token = Some(cfg.ensure_auth_token());
+        }
+
         if let Some(vault_name) = body.active_vault {
             let clean = sanitize_vault_name(&vault_name).unwrap();
             cfg.active_vault = clean;
@@ -768,7 +882,8 @@ async fn settings_post_handler(
 
     Json(json!({
         "ok": true,
-        "restart_needed": restart_needed
+        "restart_needed": restart_needed,
+        "generated_auth_token": generated_auth_token
     }))
     .into_response()
 }
@@ -827,4 +942,143 @@ async fn import_mempalace_handler(
         Ok(stats) => Json(stats).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
+}
+
+async fn graph_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(vault): Path<String>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Ok(v_arc) = state.get_or_open_vault(&vault).await else {
+        return err_resp(StatusCode::NOT_FOUND, "Vault not found");
+    };
+    let guard = v_arc.lock().await;
+    match guard.graph_summary() {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SectionActionReq {
+    vault: String,
+    project_id: String,
+    #[serde(default)]
+    source_filter: Option<String>,
+    action: String,
+}
+
+async fn section_action_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<SectionActionReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let act = match SectionAction::parse(&body.action) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let Ok(v_arc) = state.get_or_open_vault(&body.vault).await else {
+        return err_resp(StatusCode::NOT_FOUND, "Vault not found");
+    };
+    let caller = gui_caller();
+    let mut guard = v_arc.lock().await;
+    match guard.section_action(
+        &body.project_id,
+        body.source_filter.as_deref(),
+        act,
+        &caller,
+    ) {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportReq {
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    out_dir: Option<String>,
+}
+
+async fn export_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<ExportReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let fmt = body
+        .format
+        .as_deref()
+        .map(ExportFormat::from_str_lossy)
+        .unwrap_or(ExportFormat::Markdown);
+    let base_dir = match body
+        .out_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => std::path::PathBuf::from(custom),
+        None => state.data_dir().join("exports"),
+    };
+
+    let target = body
+        .vault
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+
+    let explicit_breakglass;
+    let vault_names: Vec<String> = if target.eq_ignore_ascii_case("all") {
+        explicit_breakglass = false;
+        match state.list_all_vault_stats().await {
+            Ok(stats) => stats
+                .into_iter()
+                .filter(|v| v.vault_kind != VaultKind::BreakGlass)
+                .map(|v| v.vault_name)
+                .collect(),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        let clean = match sanitize_vault_name(target) {
+            Ok(c) => c,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        explicit_breakglass = true;
+        vec![clean]
+    };
+
+    let caller = gui_caller();
+    let mut exports = Vec::new();
+    for vname in vault_names {
+        let v_arc = match state.get_or_open_vault(&vname).await {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let guard = v_arc.lock().await;
+        let vault_dir = base_dir.join(&vname);
+        match guard.write_export_dir(&vault_dir, fmt, explicit_breakglass, &caller) {
+            Ok(stats) => exports.push(stats),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "base_dir": base_dir.to_string_lossy(),
+        "format": fmt.as_str(),
+        "exports": exports
+    }))
+    .into_response()
 }

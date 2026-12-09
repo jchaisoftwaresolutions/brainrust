@@ -26,7 +26,7 @@ What `brainrust setup` does automatically:
 1. Generates your master encryption key (stored in the OS Keychain, or restricted keyfile with `--headless`) and prints your **24-word BIP-39 recovery mnemonic** once.
 2. Downloads the pure-Rust local embedding & cross-encoder reranking models (`BAAI/bge-small-en-v1.5` and `cross-encoder/ms-marco-MiniLM-L-6-v2`).
 3. Initializes **three ready-to-use encrypted vaults**: `personal`, `shared`, and `breakglass`.
-4. With `--lan`, sets `http_host = "0.0.0.0"` so Docker containers (like Open WebUI) and LAN tools can reach `/mcp`.
+4. With `--lan`, sets `http_host = "0.0.0.0"` so Docker containers (like Open WebUI) and LAN tools can reach `/mcp` (defaulting to frictionless open access, while interactively asking if you want an optional **IP/CIDR whitelist**, **MCP Bearer token**, or **Break-Glass human passphrase**).
 5. With `--service`, registers and starts BrainRust as a native background OS service:
    - **Windows**: Hidden background launcher in Startup (`BrainRustServer.vbs`)
    - **Linux**: User systemd unit (`~/.config/systemd/user/brainrust.service`)
@@ -93,6 +93,17 @@ When you genuinely need an AI assistant to have access to an emergency homelab/A
 5. Ask the assistant *"Retry that lookup"* — it reads the encrypted record once, answers you, and the lease immediately locks again.
 6. **Emergency Kill Switch**: Type `/brainrust lock_now` in chat or click **Lock All Break-Glass Now** in the Web GUI to revoke every active lease immediately.
 
+### Shared-Machine Hardening: Break-Glass Human Passphrase *(Recommended When Bots Share One Host)*
+If autonomous agents or multiple bots run on the same OS user account with local shell access, protect `breakglass` with an **Argon2id human passphrase**:
+
+```bash
+brainrust set-breakglass-passphrase
+```
+
+- `brainrust unlock` will now require a **real interactive controlling terminal (TTY)** with echo disabled — piped stdin and non-interactive agent shell calls are rejected automatically, and the passphrase is never passed on the command line where `ps` could expose it.
+- Web GUI approvals (`POST /api/v1/breakglass/approve`) also require entering the passphrase.
+- You can set, update, or remove the passphrase anytime in **Settings & Quick Setup** (`/?tab=settings`) or via `brainrust set-breakglass-passphrase --clear`.
+
 ---
 
 ## 4. Asking Your Assistant What BrainRust Can Do, Changing Settings & Undoing Mistakes
@@ -110,6 +121,9 @@ From **Settings & Quick Setup** you can:
 - Switch the default active vault (`personal` vs `shared` vs custom).
 - Toggle **Allow encrypted passwords & API tokens inside `breakglass`**.
 - Switch Bind Host between `127.0.0.1` (localhost-only) and `0.0.0.0` (LAN / Open WebUI Docker).
+- Configure opt-in **IP / CIDR Allowlist** (e.g. `192.168.1.0/24, 172.16.0.0/12`; `127.0.0.1` is always allowed) and/or generate an **MCP Bearer Token** — applied live without restarting.
+- Set or update your **Break-Glass Human Passphrase** (Argon2id).
+- Trigger a **Plain-Text & Git Drift-Audit Export** (`.md` or `.jsonl`).
 - Configure or toggle the optional **Logprob Fact Verifier** (`verify_claim` endpoint, model, and API key — never exposed back to the browser).
 - Copy your ready-to-paste Open WebUI MCP URL (`http://.../mcp`).
 
@@ -135,3 +149,42 @@ brainrust ingest ./docs --vault team_manuals --local-only
 
 - Only modified/new files are re-chunked (tracked by `mtime` + `SHA-256`), and deleted files are cleanly tombstoned.
 - Search any reference vault anytime with `search_archive` or `brainrust search "..." --archive`.
+
+---
+
+## 6. Visual Memory Map & Bulk Section Cleanup
+
+Open **`http://127.0.0.1:8765/?tab=map`** (**Memory Map & Cleanup** tab) to inspect your encrypted memory visually and clean up stale sections without hunting chunk-by-chunk:
+
+| Clustered Node Graph | Proportional Treemap |
+|---|---|
+| ![Memory Map — Clustered Node Graph](images/brainrust-web-gui-map-graph.png) | ![Memory Map — Proportional Treemap](images/brainrust-web-gui-map-treemap.png) |
+
+- Toggle live between **Clustered Node Graph** (`Vault → Project clusters → Source/Agent nodes`) and **Proportional Treemap** (rectangles sized by character/KB footprint).
+- Click any **Project** or **Source / Agent** subgroup to open the **Section Inspector**:
+  - **Forget Section** — Tombstones all active chunks in that project/source as **one reversible transaction** (`tx:...`) that you can restore in one click in *History & Undo*.
+  - **Move Hot → Cold Archive** — Demotes active working-set notes in that section to Cold Archive as **one reversible transaction**.
+  - **Purge Tombstones** — Optional permanent hard-delete (`chunks`, `chunks_fts`, `chunks_vec`, `tombstones` + SQLite `VACUUM`) when you want to permanently reclaim disk space.
+
+---
+
+## 7. Plain-Text & Git Drift-Audit Exports (`brainrust export`)
+
+Encrypted `.brvault` databases protect data at rest, while teams often want readable weekly drift audits or Git-tracked plain-text backups. Export deterministic plain-text snapshots anytime from the CLI or Web GUI (**Settings & Quick Setup**):
+
+```bash
+# Export all non-Break-Glass vaults as Git-diff-friendly Markdown files
+brainrust export ./memory-audit
+
+# Or export structured JSONL records for a single vault
+brainrust export ./memory-audit --vault shared --format jsonl
+```
+
+Each exported vault folder (`./memory-audit/<vault>/`) contains deterministically sorted files with **no volatile export-timestamp headers**, so unchanged memories produce a completely clean `git diff`:
+- `active_hot.md` — Active hot working-set chunks grouped by project
+- `cold_archive.md` — Permanent cold archive & ingested reference chunks
+- `overrides.md` — Active and historical human corrections
+- `tombstones.md` — Retired/forgotten chunks with retirement timestamps, reasons, and superseding IDs
+- `mutation_ledger.md` — Chronological reversible transaction log (`tx:...`)
+
+*(Locked `breakglass` vaults are automatically skipped unless `--include-breakglass` is passed with interactive human passphrase/TTY confirmation.)*

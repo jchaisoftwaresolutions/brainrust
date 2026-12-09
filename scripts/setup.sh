@@ -13,6 +13,7 @@ SKIP_MODELS=false
 NO_SERVICE=false
 HEADLESS=false
 FROM_SOURCE=false
+NON_INTERACTIVE=false
 PORT=8765
 
 for arg in "$@"; do
@@ -22,6 +23,7 @@ for arg in "$@"; do
     --no-service) NO_SERVICE=true ;;
     --headless) HEADLESS=true ;;
     --from-source) FROM_SOURCE=true ;;
+    --non-interactive) NON_INTERACTIVE=true ;;
     --port=*) PORT="${arg#--port=}" ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
@@ -118,6 +120,7 @@ if [[ "$LOCAL_ONLY" == false ]]; then SETUP_ARGS+=("--lan"); fi
 if [[ "$NO_SERVICE" == false ]]; then SETUP_ARGS+=("--service"); fi
 if [[ "$SKIP_MODELS" == true ]]; then SETUP_ARGS+=("--skip-models"); fi
 if [[ "$HEADLESS" == true ]]; then SETUP_ARGS+=("--headless"); fi
+if [[ "$NON_INTERACTIVE" == true ]]; then SETUP_ARGS+=("--non-interactive"); fi
 
 echo "==> Running: $BIN_PATH ${SETUP_ARGS[*]}"
 "$BIN_PATH" "${SETUP_ARGS[@]}"

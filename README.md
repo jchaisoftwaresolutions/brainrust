@@ -44,7 +44,7 @@ This single command:
 
 ## Documentation & Visual Guides
 
-- **[User Guide](docs/USER_GUIDE.md)** — `personal` vs `shared` vs `breakglass`, storing & retrieving emergency credentials safely in the Web GUI (`/?tab=breakglass`), `/brainrust help`, Web GUI settings, and lossless Undo.
+- **[User Guide](docs/USER_GUIDE.md)** — `personal` vs `shared` vs `breakglass`, storing & retrieving emergency credentials safely in the Web GUI (`/?tab=breakglass`), Break-Glass human passphrase (`brainrust set-breakglass-passphrase`), visual **Memory Map & Cleanup** (Node Graph + Proportional Treemap), plain-text Git drift-audit exports (`brainrust export`), and lossless Undo.
 - **[Hermes Agent & MemPalace Migration Guide](docs/HERMES_MIGRATION.md)** — Turnkey `brainrust setup-hermes` plugin install and read-only `brainrust import-mempalace` migration (`chroma.sqlite3`, `sqlite_exact.sqlite3`, `knowledge_graph.sqlite3`, `diary.jsonl`, `mempalace export` Markdown).
 - **[Open WebUI Visual Setup Guide](docs/OPEN_WEBUI_SETUP.md)** — Step-by-step screenshots covering MCP Streamable HTTP type, Tool ID, Access Control (`Private → Public`), and per-model Native Function Calling.
 - **[Client Integrations Guide](docs/CLIENT_INTEGRATIONS.md)** — Claude Desktop, Claude Code (`PreCompact` hooks), Cursor, Windsurf, and Hermes HTTP MCP setup.
@@ -53,9 +53,13 @@ This single command:
 
 ## Web GUI & Break-Glass Preview
 
-| Vaults & Quick Guide | Direct Break-Glass Save (Zero Chat Log) | Break-Glass Approval | Settings & Quick Connect |
-|---|---|---|---|
-| ![Vaults Overview](docs/images/brainrust-web-gui-vaults.png) | ![Break-Glass Direct Entry](docs/images/brainrust-web-gui-breakglass.png) | ![Break-Glass Unlock](docs/images/brainrust-breakglass-unlock.png) | ![Web GUI Settings](docs/images/brainrust-web-gui-settings.png) |
+| Vaults & Quick Guide | Memory Map (Node Graph) | Memory Map (Proportional Treemap) |
+|---|---|---|
+| ![Vaults Overview](docs/images/brainrust-web-gui-vaults.png) | ![Memory Map Node Graph](docs/images/brainrust-web-gui-map-graph.png) | ![Memory Map Treemap](docs/images/brainrust-web-gui-map-treemap.png) |
+
+| Direct Break-Glass Save (Zero Chat Log) | Break-Glass Human Approval | Settings, Allowlist & Plain-Text Export |
+|---|---|---|
+| ![Break-Glass Direct Entry](docs/images/brainrust-web-gui-breakglass.png) | ![Break-Glass Unlock](docs/images/brainrust-breakglass-unlock.png) | ![Web GUI Settings](docs/images/brainrust-web-gui-settings.png) |
 
 ---
 
@@ -66,7 +70,10 @@ This single command:
 - **3-Tier Vault Separation**:
   - `personal` — Default private memory (secrets rejected with Break-Glass guidance).
   - `shared` — Team/public memory (automatically searched alongside your active vault).
-  - `breakglass` — Encrypted sensitive/credential vault (`local_inference_only = true` by default); blocked from normal `search_memory` and locked behind single-use or time-limited human approval leases.
+  - `breakglass` — Encrypted sensitive/credential vault (`local_inference_only = true` by default); blocked from normal `search_memory` and locked behind single-use or time-limited human approval leases + optional **Argon2id human passphrase** (`brainrust set-breakglass-passphrase`, rejecting non-TTY bot shells).
+- **Opt-In Network Hardening (Frictionless Open Default)**: Default setup stays open for zero-friction local Open WebUI/Docker installs, while `brainrust setup` and Web GUI Settings let you restrict HTTP/MCP by **IP/CIDR allowlist** (`--allow-ips 192.168.1.0/24,172.16.0.0/12`) and/or **MCP Bearer token** (`--require-auth`).
+- **Plain-Text & Git Drift-Audit Exports (`brainrust export`)**: Export active hot memories, cold archives, human overrides, tombstones, and the reversible mutation ledger into deterministic Markdown (`.md`) or `.jsonl` files sorted for zero-noise weekly `git diff` team audits (skipping `breakglass` by default).
+- **Visual Memory Map & Bulk Section Cleanup**: Offline SVG Web GUI (`/?tab=map`) with a live toggle between **Clustered Node Graph** and **Proportional Treemap** to forget an entire Project/Source section, move Hot sections to Cold Archive (as one undoable `tx:...`), or permanently purge tombstones + `VACUUM`.
 - **Chronological Ground-Truth Retrieval**: Hybrid Reciprocal Rank Fusion (`top-10`) → CPU mini-batched Cross-Encoder reranking (`ms-marco-MiniLM-L-6-v2`) → **human overrides pinned first**, remaining chunks sorted oldest-to-newest.
 - **Lossless Mutation Ledger & Undo**: Every `stage_note`, `record_human_correction`, `archive`, `forget`, and batch `ingest` records a `tx:...` ledger entry enabling full state restoration (`/brainrust undo`).
 - **Logprobs Claim Verifier (`verify_claim`)**: Optional 1-token `YES`/`NO` `logprobs` certainty check against local OpenAI-compatible inference servers (with deterministic cross-encoder fallback) so small models avoid stated-confidence overconfidence.
@@ -79,7 +86,7 @@ This single command:
 - [`crates/brainrust-core`](crates/brainrust-core) — Encrypted SQLite VFS, key manager, sanitation gate, Candle embedder/reranker, `logprobs` verifier, vault engine, ledger undo.
 - [`crates/brainrust-ingest`](crates/brainrust-ingest) — Incremental `SHA-256`/`mtime` file & document (`PDF`, `DOCX`, `CSV`, Markdown, code) ingestion.
 - [`crates/brainrust-mcp`](crates/brainrust-mcp) — Dual-era MCP server (`stdio` + Axum HTTP) + embedded localhost Web GUI (`ui.html`).
-- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `verify`, `ui`, `unlock`, `install-clients`, `hook-stage`, `recover`).
+- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `verify`, `ui`, `unlock`, `set-breakglass-passphrase`, `export`, `import-mempalace`, `setup-hermes`, `install-clients`, `hook-stage`, `recover`).
 
 ---
 

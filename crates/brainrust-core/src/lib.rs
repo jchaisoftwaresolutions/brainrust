@@ -1,21 +1,31 @@
 pub mod config;
 pub mod crypto_vfs;
 pub mod embeddings;
+pub mod export_graph;
 pub mod key_manager;
 pub mod sanitation;
 pub mod vault;
 pub mod verifier;
 
-pub use config::{sanitize_vault_name, BrainRustConfig, EmbedderConfig, VerifierConfig};
+pub use config::{
+    is_ip_allowed, sanitize_vault_name, validate_ip_allowlist_entry, BrainRustConfig,
+    EmbedderConfig, VerifierConfig,
+};
 pub use crypto_vfs::{init_sqlite_extensions, register_vault_key, unregister_vault_key, VFS_NAME};
 pub use embeddings::{
     download_default_models, download_hf_model, is_model_cached, model_subdir, CandleEmbedder,
     CandleReranker, DeterministicHashEmbedder, EmbeddingProvider, HttpEmbedder, LexicalReranker,
     MemoryModels, RerankProvider,
 };
+pub use export_graph::{
+    source_label_for, ChunkGraphLeaf, ExportFormat, ExportStats, ExportedChunk, ExportedOverride,
+    ProjectGraphNode, SectionAction, SectionActionOutcome, SourceGraphNode, VaultExportSnapshot,
+    VaultGraphSummary,
+};
 pub use key_manager::{
-    generate_new_master_key, keyfile_path, load_master_key, parse_key_material,
-    recover_from_mnemonic, store_master_key, KeySource,
+    generate_new_master_key, hash_breakglass_passphrase, keyfile_path, load_master_key,
+    parse_key_material, recover_from_mnemonic, store_master_key, verify_breakglass_passphrase,
+    KeySource,
 };
 pub use sanitation::{
     chunk_sanitized_text, chunk_with_params, prune_retry_loops, sanitize_text,
