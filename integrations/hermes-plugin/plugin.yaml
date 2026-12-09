@@ -1,5 +1,5 @@
 name: brainrust
-version: 0.2.0
+version: 0.2.1
 description: "BrainRust — Local AES-256-GCM encrypted AI memory provider for Hermes Agent (hybrid BM25 + sqlite-vec + Candle cross-encoder reranking, human overrides, lossless undo, and Break-Glass vaults)."
 pip_dependencies: []
 hooks:

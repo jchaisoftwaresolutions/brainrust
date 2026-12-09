@@ -45,6 +45,23 @@ pub async fn run_http(state: Arc<McpState>, host: &str, port: u16) -> Result<()>
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("BrainRust Streamable HTTP MCP listening on http://{addr}/mcp");
+
+    // Background hourly encrypted auto-snapshot sweep (tiered retention: 12h, 7d, 2w, 1mo).
+    // Skips unchanged vaults via SHA-256 comparison so idle vaults cost zero disk writes.
+    let snap_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            ticker.tick().await;
+            match snap_state.run_auto_snapshot_sweep().await {
+                Ok(n) if n > 0 => info!("Auto-snapshot sweep created {n} encrypted vault snapshot(s)"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Auto-snapshot sweep error: {e}"),
+            }
+        }
+    });
+
     let app = build_router(state);
     axum::serve(
         listener,
@@ -869,5 +886,64 @@ mod tests {
         assert_eq!(exp_resp.status(), StatusCode::OK);
         assert!(exp_dir.join("personal").join("tombstones.md").exists());
         assert!(!exp_dir.join("breakglass").exists(), "all export must skip breakglass");
+
+        // 5. Encrypted snapshot create -> mutate -> live HTTP rollback -> restore works with zero restart
+        let snap_create = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/snapshots/personal")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({ "reason": "before_experiment", "pinned": true })).unwrap(),
+            ))
+            .unwrap();
+        let sc_resp = app.clone().oneshot(snap_create).await.unwrap();
+        assert_eq!(sc_resp.status(), StatusCode::OK);
+        let sc_json: Value = serde_json::from_slice(&sc_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let snap_id = sc_json["snapshot"]["snap_id"].as_str().unwrap().to_string();
+
+        // Stage an extra chunk after the snapshot
+        let _ = post_mcp(
+            &app,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "stage_note",
+                    "arguments": { "content": "Temporary experiment note to be rolled back.", "project": "exp" }
+                }
+            }),
+        )
+        .await;
+
+        // Roll back via HTTP API
+        let rb_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/snapshots/personal/rollback")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({ "target": snap_id })).unwrap(),
+            ))
+            .unwrap();
+        let rb_resp = app.clone().oneshot(rb_req).await.unwrap();
+        assert_eq!(rb_resp.status(), StatusCode::OK);
+        let rb_json: Value = serde_json::from_slice(&rb_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(rb_json["safety_snap_id"].as_str().is_some());
+
+        // Verify live graph immediately reflects rolled-back state (0 hot chunks!)
+        let g2_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/graph/personal")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let g2_json: Value = serde_json::from_slice(
+            &app.clone().oneshot(g2_req).await.unwrap().into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(g2_json["total_hot_chunks"], 0);
     }
 }

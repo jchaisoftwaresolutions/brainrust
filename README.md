@@ -76,6 +76,7 @@ This single command:
 - **Visual Memory Map & Bulk Section Cleanup**: Offline SVG Web GUI (`/?tab=map`) with a live toggle between **Clustered Node Graph** and **Proportional Treemap** to forget an entire Project/Source section, move Hot sections to Cold Archive (as one undoable `tx:...`), or permanently purge tombstones + `VACUUM`.
 - **Chronological Ground-Truth Retrieval**: Hybrid Reciprocal Rank Fusion (`top-10`) → CPU mini-batched Cross-Encoder reranking (`ms-marco-MiniLM-L-6-v2`) → **human overrides pinned first**, remaining chunks sorted oldest-to-newest.
 - **Lossless Mutation Ledger & Undo**: Every `stage_note`, `record_human_correction`, `archive`, `forget`, and batch `ingest` records a `tx:...` ledger entry enabling full state restoration (`/brainrust undo`).
+- **Encrypted Snapshots & Time-Travel Rollbacks (`12h` / `7d` / `2w` / `1mo`)**: Automatic hourly AES-256-GCM encrypted point-in-time vault snapshots (skipping unchanged vaults via SHA-256) with GFS-style tiered retention across **Last 12 hours**, **7 days**, **2 weeks**, and **1 month**, live hot-reload rollback in the Web GUI (`/?tab=history`) or CLI (`brainrust snapshots rollback 7d`), and an automatic `pre_rollback` safety snapshot before every restore.
 - **Logprobs Claim Verifier (`verify_claim`)**: Optional 1-token `YES`/`NO` `logprobs` certainty check against local OpenAI-compatible inference servers (with deterministic cross-encoder fallback) so small models avoid stated-confidence overconfidence.
 - **Dual-Era MCP Server**: Simultaneous `stdio` + Axum Streamable HTTP (`/mcp`) supporting MCP `2026-07-28`, `2025-11-25`, and earlier specs.
 
@@ -86,7 +87,7 @@ This single command:
 - [`crates/brainrust-core`](crates/brainrust-core) — Encrypted SQLite VFS, key manager, sanitation gate, Candle embedder/reranker, `logprobs` verifier, vault engine, ledger undo.
 - [`crates/brainrust-ingest`](crates/brainrust-ingest) — Incremental `SHA-256`/`mtime` file & document (`PDF`, `DOCX`, `CSV`, Markdown, code) ingestion.
 - [`crates/brainrust-mcp`](crates/brainrust-mcp) — Dual-era MCP server (`stdio` + Axum HTTP) + embedded localhost Web GUI (`ui.html`).
-- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `verify`, `ui`, `unlock`, `set-breakglass-passphrase`, `export`, `import-mempalace`, `setup-hermes`, `install-clients`, `hook-stage`, `recover`).
+- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `snapshots`, `verify`, `ui`, `unlock`, `set-breakglass-passphrase`, `export`, `import-mempalace`, `setup-hermes`, `install-clients`, `hook-stage`, `recover`).
 
 ---
 

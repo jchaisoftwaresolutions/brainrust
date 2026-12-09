@@ -188,3 +188,30 @@ Each exported vault folder (`./memory-audit/<vault>/`) contains deterministicall
 - `mutation_ledger.md` — Chronological reversible transaction log (`tx:...`)
 
 *(Locked `breakglass` vaults are automatically skipped unless `--include-breakglass` is passed with interactive human passphrase/TTY confirmation.)*
+
+---
+
+## 8. Encrypted Point-in-Time Snapshots & Time-Travel Rollbacks (`12h` / `7d` / `2w` / `1mo`)
+
+In addition to per-edit transaction undo (`/brainrust undo`), BrainRust automatically maintains **AES-256-GCM encrypted point-in-time vault snapshots** (`<data_dir>/snapshots/<vault>/`) on a tiered retention schedule whenever a vault changes:
+
+| Retention Bucket | What Is Kept | Rollback Shortcut |
+|---|---|---|
+| **Last 12 Hours** | Up to 1 hourly snapshot per hour for the last 12 hours | `12h` |
+| **7 Days (1 Week)** | 1 daily snapshot per day across the last 7 days | `7d` (or `1w`) |
+| **2 Weeks** | Closest anchor snapshot in the 7–14 day window | `2w` |
+| **1 Month** | Closest anchor snapshot in the 14–45 day window | `1mo` (or `30d`) |
+| **Manual / Safety** | Pinned snapshots + up to 24 manual & `pre_rollback` snapshots | `snap:...` |
+
+![BrainRust Encrypted Snapshots and Time-Travel Rollback](images/brainrust-web-gui-snapshots.png)
+
+- **Zero Disk Waste on Idle Vaults**: The hourly background sweep compares the vault's SHA-256 hash against the latest snapshot and skips unchanged vaults.
+- **Reversible Rollbacks**: Before restoring any snapshot, BrainRust verifies the snapshot's SHA-256 and decryption key, then automatically takes a **`pre_rollback`** safety snapshot of your current state so you can roll forward again in one click.
+- **Live Hot-Reload**: Clicking **Rollback** in the Web GUI (`http://127.0.0.1:8765/?tab=history`) swaps the encrypted `.brvault` and re-opens it live with zero server restart.
+- **CLI Commands**:
+  ```bash
+  brainrust snapshots list --vault personal
+  brainrust snapshots create --vault personal --note "before refactor" --pin
+  brainrust snapshots rollback 7d --vault personal
+  brainrust snapshots rollback snap:20261208T120000Z-a1b2c3 --vault personal
+  ```

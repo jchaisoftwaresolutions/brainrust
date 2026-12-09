@@ -4,6 +4,7 @@ pub mod embeddings;
 pub mod export_graph;
 pub mod key_manager;
 pub mod sanitation;
+pub mod snapshots;
 pub mod vault;
 pub mod verifier;
 
@@ -31,6 +32,12 @@ pub use sanitation::{
     chunk_sanitized_text, chunk_with_params, prune_retry_loops, sanitize_text,
     sanitize_text_with_policy, ChunkContext, SanitationOutcome, SanitizedChunk, StagingTurn,
     Temperature, TrustTier,
+};
+pub use snapshots::{
+    create_vault_snapshot, delete_vault_snapshot, list_vault_snapshots, resolve_snapshot_target,
+    rollback_vault_file, snapshots_root_dir, vault_snapshots_dir, HorizonRecommendations,
+    RollbackOutcome, SnapshotCreateOutcome, SnapshotListResponse, SnapshotMeta,
+    SnapshotRetentionPolicy,
 };
 pub use vault::{
     AuditLogEntry, BreakGlassLease, BreakGlassRequest, CallerContext, ChunkStateSnapshot,

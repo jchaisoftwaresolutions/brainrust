@@ -5,12 +5,13 @@ mod tty;
 
 use anyhow::{bail, Result};
 use brainrust_core::{
-    download_default_models, evaluate_with_reranker_fallback, generate_new_master_key,
-    hash_breakglass_passphrase, load_master_key, prune_retry_loops, recover_from_mnemonic,
-    sanitize_vault_name, store_master_key, validate_ip_allowlist_entry,
+    create_vault_snapshot, delete_vault_snapshot, download_default_models,
+    evaluate_with_reranker_fallback, generate_new_master_key, hash_breakglass_passphrase,
+    list_vault_snapshots, load_master_key, prune_retry_loops, recover_from_mnemonic,
+    rollback_vault_file, sanitize_vault_name, store_master_key, validate_ip_allowlist_entry,
     verify_breakglass_passphrase, BrainRustConfig, CallerContext, ChunkContext, EmbedderConfig,
-    ExportFormat, InferenceLocality, LogprobVerifier, MemoryModels, StagingTurn, Temperature,
-    TrustTier, Vault, VaultInitMeta, VaultKind, VerifierConfig,
+    ExportFormat, InferenceLocality, LogprobVerifier, MemoryModels, SnapshotRetentionPolicy,
+    StagingTurn, Temperature, TrustTier, Vault, VaultInitMeta, VaultKind, VerifierConfig,
 };
 use brainrust_ingest::{
     discover_mempalace_path, import_mempalace, ingest_path, IngestOptions, MemPalaceImportOptions,
@@ -57,6 +58,46 @@ enum ServiceCmd {
     Stop,
     /// Check whether BrainRust background HTTP service is running and registered
     Status,
+}
+
+#[derive(Subcommand)]
+enum SnapshotCmd {
+    /// List encrypted point-in-time snapshots and recommended 12h / 7d / 2w / 1mo rollback horizons
+    List {
+        /// Vault name (defaults to active vault)
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Create an immediate encrypted snapshot of a vault
+    Create {
+        /// Vault name (defaults to active vault)
+        #[arg(long)]
+        vault: Option<String>,
+        /// Optional note/reason label (default: manual)
+        #[arg(long, default_value = "manual")]
+        note: String,
+        /// Pin this snapshot so automatic retention pruning never deletes it
+        #[arg(long)]
+        pin: bool,
+    },
+    /// Roll back a vault to a snapshot ID (snap:...) or horizon shortcut (12h, 7d, 2w, 1mo)
+    Rollback {
+        /// Target snapshot ID (snap:...) or horizon shortcut: 12h | 7d | 2w | 1mo | latest
+        target: String,
+        /// Vault name (defaults to active vault)
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Delete a specific encrypted snapshot
+    Delete {
+        /// Snapshot ID (snap:...)
+        snap_id: String,
+        /// Vault name (defaults to active vault)
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Run a tiered auto-snapshot sweep across all vaults (skips unchanged vaults via SHA-256)
+    Sweep,
 }
 
 #[derive(Subcommand)]
@@ -214,6 +255,11 @@ enum Commands {
         /// Vault name (defaults to active vault)
         #[arg(long)]
         vault: Option<String>,
+    },
+    /// Manage AES-256-GCM encrypted point-in-time snapshots & rollbacks (12h / 7d / 2w / 1mo)
+    Snapshots {
+        #[command(subcommand)]
+        action: SnapshotCmd,
     },
     /// Check whether a claim is backed by stored vault evidence (uses local logprobs if configured)
     Verify {
@@ -451,6 +497,7 @@ async fn main() -> Result<()> {
         Commands::Status => cmd_status(&data_dir),
         Commands::History { vault, limit } => cmd_history(&data_dir, vault, limit),
         Commands::Undo { target, vault } => cmd_undo(&data_dir, &target, vault),
+        Commands::Snapshots { action } => cmd_snapshots(&data_dir, action),
         Commands::Verify {
             claim,
             vault,
@@ -1430,6 +1477,151 @@ fn cmd_export(
         println!("No vaults were exported.");
     }
     Ok(())
+}
+
+fn cmd_snapshots(data_dir: &Path, action: SnapshotCmd) -> Result<()> {
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
+    let policy = SnapshotRetentionPolicy::default();
+
+    match action {
+        SnapshotCmd::List { vault } => {
+            let vname = sanitize_vault_name(vault.as_deref().unwrap_or(&cfg.active_vault))?;
+            let list = list_vault_snapshots(data_dir, &vname)?;
+            println!("Encrypted Snapshots for `{}` ({}):", list.vault_name, list.snapshots.len());
+            println!(
+                "  Horizons: 12h={} | 7d={} | 2w={} | 1mo={}",
+                list.horizons.last_12h.as_deref().unwrap_or("—"),
+                list.horizons.d7.as_deref().unwrap_or("—"),
+                list.horizons.w2.as_deref().unwrap_or("—"),
+                list.horizons.mo1.as_deref().unwrap_or("—"),
+            );
+            for s in list.snapshots {
+                let buckets = if s.buckets.is_empty() {
+                    s.reason.clone()
+                } else {
+                    format!("{} ({})", s.buckets.join(","), s.reason)
+                };
+                println!(
+                    "  - {} | {} | [{}] | hot={} cold={} tomb={} ovr={} | {} bytes",
+                    s.snap_id,
+                    s.created_at,
+                    buckets,
+                    s.hot_chunks,
+                    s.cold_chunks,
+                    s.tombstoned_chunks,
+                    s.human_overrides,
+                    s.size_bytes
+                );
+            }
+            Ok(())
+        }
+        SnapshotCmd::Create { vault, note, pin } => {
+            let vname = sanitize_vault_name(vault.as_deref().unwrap_or(&cfg.active_vault))?;
+            let (master_key, _) = load_master_key(data_dir)?;
+            let path = BrainRustConfig::vault_path(data_dir, &vname)?;
+            let stats = Vault::open_existing(&path, &master_key)?.stats()?;
+            let res = create_vault_snapshot(
+                data_dir,
+                &vname,
+                &note,
+                pin,
+                Some(&stats),
+                None,
+                &policy,
+            )?;
+            if let Some(s) = res.snapshot {
+                println!(
+                    "Created encrypted snapshot `{}` for `{vname}` ({} bytes, pruned={}).",
+                    s.snap_id, s.size_bytes, res.pruned_count
+                );
+            } else {
+                println!(
+                    "Snapshot skipped for `{vname}`: {}",
+                    res.skipped_reason.unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        SnapshotCmd::Rollback { target, vault } => {
+            let vname = sanitize_vault_name(vault.as_deref().unwrap_or(&cfg.active_vault))?;
+            let (master_key, _) = load_master_key(data_dir)?;
+            let path = BrainRustConfig::vault_path(data_dir, &vname)?;
+            let (is_bg, current_stats) = {
+                let v = Vault::open_existing(&path, &master_key)?;
+                (v.meta().vault_kind == VaultKind::BreakGlass, v.stats()?)
+            };
+            if is_bg {
+                if let Some(hash) = cfg
+                    .breakglass_passphrase_hash
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let entered = tty::prompt_passphrase_tty(
+                        "Break-Glass human passphrase required for rollback: ",
+                    )?;
+                    if !verify_breakglass_passphrase(hash, &entered) {
+                        bail!("Invalid Break-Glass human passphrase. Rollback denied.");
+                    }
+                }
+            }
+            let out = rollback_vault_file(
+                data_dir,
+                &vname,
+                &target,
+                &master_key,
+                Some(&current_stats),
+            )?;
+            println!(
+                "Rolled back `{}` to `{}` (created {}).",
+                out.vault_name, out.restored_snap_id, out.restored_created_at
+            );
+            if let Some(safety) = out.safety_snap_id {
+                println!(
+                    "  Saved pre-rollback safety snapshot: `{safety}` (roll forward anytime with `brainrust snapshots rollback {safety} --vault {vname}`)."
+                );
+            }
+            println!("  Note: If `brainrust serve` is running as a background service, use the Web GUI Rollback button for live hot-reload or restart the service.");
+            Ok(())
+        }
+        SnapshotCmd::Delete { snap_id, vault } => {
+            let vname = sanitize_vault_name(vault.as_deref().unwrap_or(&cfg.active_vault))?;
+            let deleted = delete_vault_snapshot(data_dir, &vname, &snap_id)?;
+            if deleted {
+                println!("Deleted snapshot `{snap_id}` from `{vname}`.");
+            } else {
+                println!("Snapshot `{snap_id}` not found in `{vname}`.");
+            }
+            Ok(())
+        }
+        SnapshotCmd::Sweep => {
+            let (master_key, _) = load_master_key(data_dir)?;
+            let names = discover_vault_names(data_dir)?;
+            let mut created = 0usize;
+            for name in names {
+                let path = BrainRustConfig::vault_path(data_dir, &name)?;
+                let stats = Vault::open_existing(&path, &master_key)
+                    .ok()
+                    .and_then(|v| v.stats().ok());
+                let res = create_vault_snapshot(
+                    data_dir,
+                    &name,
+                    "auto",
+                    false,
+                    stats.as_ref(),
+                    None,
+                    &policy,
+                )?;
+                if res.created {
+                    created += 1;
+                    if let Some(s) = res.snapshot {
+                        println!("  Created `{}` for `{name}` (pruned={})", s.snap_id, res.pruned_count);
+                    }
+                }
+            }
+            println!("Auto-snapshot sweep finished ({created} new encrypted snapshot(s)).");
+            Ok(())
+        }
+    }
 }
 
 fn cmd_install_clients(data_dir: &Path, dry_run: bool) -> Result<()> {

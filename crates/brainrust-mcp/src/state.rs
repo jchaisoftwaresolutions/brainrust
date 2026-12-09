@@ -1,6 +1,8 @@
 use anyhow::Result;
 use brainrust_core::{
-    sanitize_vault_name, BrainRustConfig, LogprobVerifier, MemoryModels, Vault, VaultInitMeta,
+    create_vault_snapshot, delete_vault_snapshot, list_vault_snapshots, rollback_vault_file,
+    sanitize_vault_name, BrainRustConfig, LogprobVerifier, MemoryModels, RollbackOutcome,
+    SnapshotCreateOutcome, SnapshotListResponse, SnapshotRetentionPolicy, Vault, VaultInitMeta,
     VaultKind, VaultStats,
 };
 use std::collections::{HashMap, HashSet};
@@ -204,5 +206,91 @@ impl McpState {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub async fn snapshot_vault(
+        &self,
+        vault_name: &str,
+        reason: &str,
+        pinned: bool,
+    ) -> Result<SnapshotCreateOutcome> {
+        let clean = sanitize_vault_name(vault_name)?;
+        let v_arc = self.get_or_open_vault(&clean).await?;
+        let guard = v_arc.lock().await;
+        let stats = guard.stats()?;
+        let policy = SnapshotRetentionPolicy::default();
+        create_vault_snapshot(
+            &self.data_dir,
+            &clean,
+            reason,
+            pinned,
+            Some(&stats),
+            None,
+            &policy,
+        )
+    }
+
+    pub async fn list_snapshots(&self, vault_name: &str) -> Result<SnapshotListResponse> {
+        let clean = sanitize_vault_name(vault_name)?;
+        list_vault_snapshots(&self.data_dir, &clean)
+    }
+
+    pub async fn delete_snapshot(&self, vault_name: &str, snap_id: &str) -> Result<bool> {
+        let clean = sanitize_vault_name(vault_name)?;
+        delete_vault_snapshot(&self.data_dir, &clean, snap_id)
+    }
+
+    /// Hot-reloadable vault rollback: closes the live SQLite handle, creates a `pre_rollback`
+    /// safety snapshot, atomically restores the encrypted snapshot, and re-opens the vault.
+    pub async fn rollback_vault(
+        &self,
+        vault_name: &str,
+        target: &str,
+    ) -> Result<RollbackOutcome> {
+        let clean = sanitize_vault_name(vault_name)?;
+        let current_stats = {
+            if let Ok(v_arc) = self.get_or_open_vault(&clean).await {
+                let guard = v_arc.lock().await;
+                guard.stats().ok()
+            } else {
+                None
+            }
+        };
+
+        // Hold exclusive write lock on the vault map while closing & swapping the file
+        let outcome = {
+            let mut map = self.vaults.write().await;
+            if let Some(v_arc) = map.remove(&clean) {
+                // Ensure no in-flight operation still holds the mutex before dropping
+                let guard = v_arc.lock().await;
+                drop(guard);
+                drop(v_arc);
+            }
+            rollback_vault_file(
+                &self.data_dir,
+                &clean,
+                target,
+                &self.master_key,
+                current_stats.as_ref(),
+            )?
+        };
+
+        // Re-open restored vault so active MCP & Web GUI sessions see it immediately
+        let _ = self.get_or_open_vault(&clean).await?;
+        Ok(outcome)
+    }
+
+    /// Periodic auto-snapshot sweep across all vaults in `<data_dir>/vaults` (skips unchanged files).
+    pub async fn run_auto_snapshot_sweep(&self) -> Result<usize> {
+        let stats = self.list_all_vault_stats().await?;
+        let mut created = 0usize;
+        for vs in stats {
+            if let Ok(res) = self.snapshot_vault(&vs.vault_name, "auto", false).await {
+                if res.created {
+                    created += 1;
+                }
+            }
+        }
+        Ok(created)
     }
 }

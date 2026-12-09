@@ -128,7 +128,7 @@
       <button class="tab" onclick="showTab('breakglass', this)">Break-Glass Vault</button>
       <button class="tab" onclick="showTab('search', this)">Search &amp; Add Notes</button>
       <button class="tab" onclick="showTab('map', this)">Memory Map &amp; Cleanup</button>
-      <button class="tab" onclick="showTab('history', this)">History &amp; Undo</button>
+      <button class="tab" onclick="showTab('history', this)">History &amp; Snapshots</button>
       <button class="tab" onclick="showTab('audit', this)">Audit Log</button>
       <button class="tab" onclick="showTab('settings', this)">Settings &amp; Quick Setup</button>
     </div>
@@ -286,21 +286,48 @@
       </div>
     </section>
 
-    <section id="tab-history" class="card hidden">
-      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-        <h2 style="margin:0">Mutation Ledger &amp; Lossless Undo</h2>
-        <div class="row">
-          <select id="history-vault" onchange="loadHistory()"></select>
+    <section id="tab-history" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <div class="row">
+            <h2 style="margin:0">Encrypted Snapshots &amp; Time-Travel Rollback</h2>
+            <select id="history-vault" onchange="loadHistory()"></select>
+          </div>
+          <div class="row">
+            <input id="snap-note-input" placeholder="Optional snapshot note..." style="width:200px" />
+            <label style="font-size:0.83rem"><input type="checkbox" id="snap-pin-cb" /> Pin</label>
+            <button class="primary" onclick="takeSnapshotNow()">Take Snapshot Now</button>
+          </div>
+        </div>
+        <p style="color:var(--muted); font-size:0.84rem; margin:0 0 10px;">
+          BrainRust automatically saves AES-256-GCM encrypted point-in-time snapshots on a tiered retention schedule (<strong>Last 12h</strong>, <strong>7 Days</strong>, <strong>2 Weeks</strong>, <strong>1 Month</strong>) whenever a vault changes. Rolling back automatically saves a <code>pre_rollback</code> safety snapshot first so even a rollback is reversible.
+        </p>
+        <div class="row" style="margin-bottom:12px;">
+          <span style="font-size:0.83rem; color:var(--muted)">Quick Rollback Horizons:</span>
+          <button id="btn-hz-12h" onclick="rollbackHorizon('12h')" disabled>Last 12h</button>
+          <button id="btn-hz-7d" onclick="rollbackHorizon('7d')" disabled>7 Days</button>
+          <button id="btn-hz-2w" onclick="rollbackHorizon('2w')" disabled>2 Weeks</button>
+          <button id="btn-hz-1mo" onclick="rollbackHorizon('1mo')" disabled>1 Month</button>
+        </div>
+        <table>
+          <thead><tr><th>Snapshot ID</th><th>Created (UTC)</th><th>Tier / Reason</th><th>Records</th><th>Size</th><th>Actions</th></tr></thead>
+          <tbody id="snapshots-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0">Mutation Ledger &amp; Lossless Undo</h2>
           <button class="warn" onclick="undoMutation('last')">Undo Last Active</button>
         </div>
+        <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+          Every individual memory write, human correction, section archive, and deletion is logged here. Click <strong>Undo</strong> to revert a single edit without rolling back the entire vault.
+        </p>
+        <table>
+          <thead><tr><th>Tx ID</th><th>Action</th><th>Status</th><th>Timestamp</th><th>Summary</th><th>Action</th></tr></thead>
+          <tbody id="history-tbody"></tbody>
+        </table>
       </div>
-      <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
-        Every memory write, human correction, archive, and deletion is logged here. Click <strong>Undo</strong> to restore the exact state before any mistaken edit.
-      </p>
-      <table>
-        <thead><tr><th>Tx ID</th><th>Action</th><th>Status</th><th>Timestamp</th><th>Summary</th><th>Action</th></tr></thead>
-        <tbody id="history-tbody"></tbody>
-      </table>
     </section>
 
     <section id="tab-audit" class="card hidden">
@@ -850,7 +877,11 @@ async function recordCorrection() {
 
 async function loadHistory() {
   const vault = document.getElementById('history-vault').value || state.activeVault;
-  const rows = await api('/api/v1/history/' + encodeURIComponent(vault));
+  const [rows, snaps] = await Promise.all([
+    api('/api/v1/history/' + encodeURIComponent(vault)),
+    api('/api/v1/snapshots/' + encodeURIComponent(vault))
+  ]);
+  renderSnapshots(snaps);
   const tb = document.getElementById('history-tbody');
   tb.innerHTML = '';
   (rows.mutations || []).forEach(m => {
@@ -864,6 +895,91 @@ async function loadHistory() {
       <td>${m.undone ? '' : `<button class="warn" onclick="undoMutation('${m.tx_id}')">Undo</button>`}</td>`;
     tb.appendChild(tr);
   });
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function renderSnapshots(data) {
+  const hz = data.horizons || {};
+  const mapBtn = (id, snapId, label) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !snapId;
+    el.title = snapId ? `Rollback to ${snapId}` : `No snapshot recorded in ${label} window yet`;
+  };
+  mapBtn('btn-hz-12h', hz.last_12h, '12h');
+  mapBtn('btn-hz-7d', hz.d7, '7d');
+  mapBtn('btn-hz-2w', hz.w2, '2w');
+  mapBtn('btn-hz-1mo', hz.mo1, '1mo');
+
+  const tb = document.getElementById('snapshots-tbody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  const list = data.snapshots || [];
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No snapshots yet for this vault. Click <strong>Take Snapshot Now</strong> or wait for the automatic hourly sweep.</td></tr>';
+    return;
+  }
+  list.forEach(s => {
+    const badges = (s.buckets || []).map(b => {
+      const cls = (b === '12h' || b === 'latest') ? 'ok' : (b === 'pre_rollback' || b === 'pinned' ? 'warn' : '');
+      return `<span class="pill ${cls}">${escHtml(b)}</span>`;
+    }).join(' ');
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><code>${escHtml(s.snap_id)}</code></td>
+      <td>${escHtml(s.created_at)}</td>
+      <td>${badges || '<span class="pill">' + escHtml(s.reason) + '</span>'} <span style="color:var(--muted); font-size:0.8rem">${escHtml(s.reason)}</span></td>
+      <td>${s.hot_chunks} hot / ${s.cold_chunks} cold / ${s.tombstoned_chunks} tomb / ${s.human_overrides} ovr</td>
+      <td>${fmtBytes(s.size_bytes)}</td>
+      <td class="row">
+        <button class="warn" onclick="rollbackToTarget('${escHtml(s.snap_id)}')">Rollback</button>
+        <button class="danger" onclick="deleteSnapshot('${escHtml(s.snap_id)}')">Delete</button>
+      </td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function takeSnapshotNow() {
+  const vault = document.getElementById('history-vault').value || state.activeVault;
+  const reason = document.getElementById('snap-note-input').value.trim() || 'manual';
+  const pinned = document.getElementById('snap-pin-cb').checked;
+  const res = await api('/api/v1/snapshots/' + encodeURIComponent(vault), 'POST', { reason, pinned });
+  document.getElementById('snap-note-input').value = '';
+  document.getElementById('snap-pin-cb').checked = false;
+  toast(res.created ? 'Created encrypted snapshot ' + res.snapshot.snap_id : (res.skipped_reason || 'Skipped'));
+  await loadHistory();
+}
+
+async function rollbackHorizon(horizon) {
+  await rollbackToTarget(horizon);
+}
+
+async function rollbackToTarget(target) {
+  const vault = document.getElementById('history-vault').value || state.activeVault;
+  if (!confirm(`Roll back vault '${vault}' to snapshot '${target}'?\n\nBrainRust will automatically save a pre_rollback safety snapshot of your current state first so you can roll forward again anytime.`)) return;
+  let passphrase = null;
+  if (vault === 'breakglass' && state.bgPassphraseRequired) {
+    passphrase = prompt('Enter your Break-Glass human passphrase to roll back breakglass:') || '';
+    if (!passphrase) return;
+  }
+  const res = await api('/api/v1/snapshots/' + encodeURIComponent(vault) + '/rollback', 'POST', { target, passphrase });
+  toast(`Rolled back '${vault}' to ${res.restored_snap_id}` + (res.safety_snap_id ? ` (safety backup: ${res.safety_snap_id})` : ''));
+  await refreshAll();
+  await loadHistory();
+}
+
+async function deleteSnapshot(snap_id) {
+  const vault = document.getElementById('history-vault').value || state.activeVault;
+  if (!confirm(`Delete encrypted snapshot '${snap_id}'?`)) return;
+  await api('/api/v1/snapshots/' + encodeURIComponent(vault) + '/delete', 'POST', { snap_id });
+  toast('Deleted snapshot ' + snap_id);
+  await loadHistory();
 }
 
 async function undoMutation(target_id) {

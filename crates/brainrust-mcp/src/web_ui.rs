@@ -44,6 +44,9 @@ pub fn web_ui_routes() -> Router<Arc<McpState>> {
         .route("/api/v1/graph/{vault}", get(graph_handler))
         .route("/api/v1/section-action", post(section_action_handler))
         .route("/api/v1/export", post(export_handler))
+        .route("/api/v1/snapshots/{vault}", get(snapshots_list_handler).post(snapshots_create_handler))
+        .route("/api/v1/snapshots/{vault}/rollback", post(snapshots_rollback_handler))
+        .route("/api/v1/snapshots/{vault}/delete", post(snapshots_delete_handler))
 }
 
 #[derive(Deserialize)]
@@ -1081,4 +1084,111 @@ async fn export_handler(
         "exports": exports
     }))
     .into_response()
+}
+
+async fn snapshots_list_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(vault): Path<String>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match state.list_snapshots(&vault).await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotCreateReq {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+}
+
+async fn snapshots_create_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(vault): Path<String>,
+    Json(body): Json<SnapshotCreateReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    match state.snapshot_vault(&vault, reason, body.pinned).await {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotRollbackReq {
+    target: String,
+    #[serde(default)]
+    passphrase: Option<String>,
+}
+
+async fn snapshots_rollback_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(vault): Path<String>,
+    Json(body): Json<SnapshotRollbackReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    // Enforce Break-Glass human passphrase if rolling back a Break-Glass vault
+    let is_bg = if let Ok(v_arc) = state.get_or_open_vault(&vault).await {
+        v_arc.lock().await.meta().vault_kind == VaultKind::BreakGlass
+    } else {
+        vault.eq_ignore_ascii_case("breakglass")
+    };
+    if is_bg {
+        let cfg = state.config.read().await;
+        if let Some(hash) = cfg
+            .breakglass_passphrase_hash
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let candidate = body.passphrase.as_deref().unwrap_or("");
+            if candidate.is_empty() || !verify_breakglass_passphrase(hash, candidate) {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "Break-Glass human passphrase required to roll back a Break-Glass vault",
+                );
+            }
+        }
+    }
+    match state.rollback_vault(&vault, &body.target).await {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotDeleteReq {
+    snap_id: String,
+}
+
+async fn snapshots_delete_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(vault): Path<String>,
+    Json(body): Json<SnapshotDeleteReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    match state.delete_snapshot(&vault, &body.snap_id).await {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
