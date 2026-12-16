@@ -1,4 +1,4 @@
-use crate::protocol::handle_jsonrpc_payload;
+use crate::protocol::{handle_jsonrpc_payload, McpRequestContext};
 use crate::state::McpState;
 use anyhow::Result;
 use brainrust_core::{CallerContext, InferenceLocality};
@@ -14,11 +14,11 @@ pub async fn run_stdio(state: Arc<McpState>) -> Result<()> {
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
 
-    let caller = CallerContext {
+    let req_ctx = McpRequestContext::local_admin(CallerContext {
         user_id: "local".to_string(),
         agent_id: "stdio-client".to_string(),
         inference_locality: InferenceLocality::Local,
-    };
+    });
 
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
@@ -42,7 +42,7 @@ pub async fn run_stdio(state: Arc<McpState>) -> Result<()> {
             }
         };
 
-        let outcome = handle_jsonrpc_payload(&state, &caller, payload, Some("stdio")).await;
+        let outcome = handle_jsonrpc_payload(&state, &req_ctx, payload, Some("stdio")).await;
         if let Some(resp) = outcome.body {
             let mut out_bytes = serde_json::to_vec(&resp)?;
             out_bytes.push(b'\n');

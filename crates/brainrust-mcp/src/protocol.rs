@@ -1,7 +1,8 @@
 use crate::state::McpState;
 use brainrust_core::{
     evaluate_with_reranker_fallback, sanitize_vault_name, BrainRustConfig, CallerContext,
-    ChunkContext, SearchResponse, Temperature, TrustTier, VaultError, VaultKind,
+    CallerRole, ChunkContext, NewProposal, ReadPolicy, SearchResponse, Temperature, TrustTier,
+    VaultError, VaultKind, WritePolicy,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,91 @@ impl JsonRpcResp {
     }
 }
 
+/// Authenticated MCP request context (identity, role, per-user private vault, and optional team scope).
+#[derive(Debug, Clone)]
+pub struct McpRequestContext {
+    pub caller: CallerContext,
+    pub role: CallerRole,
+    /// Set to `Some("user_<slug>")` when `trust_openwebui_headers = true` and a non-local user header is present.
+    pub private_vault: Option<String>,
+    /// Set to `Some("team_<slug>")` (or custom vault) when connected via `/mcp?team=<name>` or `/mcp?vault=<name>`.
+    pub scoped_team_vault: Option<String>,
+}
+
+impl McpRequestContext {
+    pub fn local_admin(caller: CallerContext) -> Self {
+        Self {
+            caller,
+            role: CallerRole::Admin,
+            private_vault: None,
+            scoped_team_vault: None,
+        }
+    }
+
+    pub fn can_access_vault(&self, vault_name: &str) -> bool {
+        if vault_name.starts_with("user_") {
+            // Strict private-vault isolation: no other user (or admin via MCP) can access another user's private vault.
+            return self.private_vault.as_deref() == Some(vault_name);
+        }
+        if vault_name.starts_with("team_") {
+            // Team vaults are accessible via their scoped Open WebUI Group URL (`/mcp?team=...`) or by Admins.
+            return self.scoped_team_vault.as_deref() == Some(vault_name)
+                || self.role == CallerRole::Admin;
+        }
+        true
+    }
+
+    pub fn is_vault_visible_in_all(&self, vault_name: &str) -> bool {
+        if !self.can_access_vault(vault_name) {
+            return false;
+        }
+        if self.private_vault.is_some() && vault_name.eq_ignore_ascii_case("personal") {
+            return false;
+        }
+        true
+    }
+
+    pub fn default_vault(&self, global_active: &str) -> String {
+        if let Some(ref pv) = self.private_vault {
+            return pv.clone();
+        }
+        if let Some(ref tv) = self.scoped_team_vault {
+            return tv.clone();
+        }
+        global_active.to_string()
+    }
+
+    pub fn resolve_vault(&self, raw: Option<&str>, global_active: &str) -> anyhow::Result<String> {
+        let resolved = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => self.default_vault(global_active),
+            Some(v) if v.eq_ignore_ascii_case("personal") => {
+                if let Some(ref pv) = self.private_vault {
+                    pv.clone()
+                } else {
+                    "personal".to_string()
+                }
+            }
+            Some(v) if v.eq_ignore_ascii_case("team") => {
+                if let Some(ref tv) = self.scoped_team_vault {
+                    tv.clone()
+                } else {
+                    anyhow::bail!("No team scope configured on this MCP connection (use /mcp?team=<name>)");
+                }
+            }
+            Some(v) => sanitize_vault_name(v)?,
+        };
+
+        if !self.can_access_vault(&resolved) {
+            anyhow::bail!(
+                "Access denied: caller '{}' is not authorized to access vault '{}'",
+                self.caller.user_id,
+                resolved
+            );
+        }
+        Ok(resolved)
+    }
+}
+
 /// Output of processing a JSON-RPC payload (single message or batch).
 pub struct HandleOutcome {
     pub body: Option<Value>,
@@ -94,7 +180,7 @@ pub struct HandleOutcome {
 
 pub async fn handle_jsonrpc_payload(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     payload: Value,
     existing_session_id: Option<&str>,
 ) -> HandleOutcome {
@@ -103,7 +189,7 @@ pub async fn handle_jsonrpc_payload(
             let mut responses = Vec::new();
             let mut minted_sid = None;
             for item in items {
-                let single = handle_single(state, caller, item, existing_session_id).await;
+                let single = handle_single(state, req_ctx, item, existing_session_id).await;
                 if single.new_session_id.is_some() {
                     minted_sid = single.new_session_id;
                 }
@@ -120,13 +206,13 @@ pub async fn handle_jsonrpc_payload(
                 new_session_id: minted_sid,
             }
         }
-        other => handle_single(state, caller, other, existing_session_id).await,
+        other => handle_single(state, req_ctx, other, existing_session_id).await,
     }
 }
 
 async fn handle_single(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     val: Value,
     existing_session_id: Option<&str>,
 ) -> HandleOutcome {
@@ -184,7 +270,7 @@ async fn handle_single(
         }
         "ping" => JsonRpcResp::ok(id, json!({})),
         "tools/list" => JsonRpcResp::ok(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(state, caller, id, req.params).await,
+        "tools/call" => handle_tool_call(state, req_ctx, id, req.params).await,
         "prompts/list" => JsonRpcResp::ok(
             id,
             json!({
@@ -203,7 +289,7 @@ async fn handle_single(
                 ]
             }),
         ),
-        "prompts/get" => handle_prompt_get(state, caller, id, req.params).await,
+        "prompts/get" => handle_prompt_get(state, req_ctx, id, req.params).await,
         other => JsonRpcResp::err(id, -32601, format!("Method not found: {other}")),
     };
 
@@ -307,7 +393,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["help", "status", "vaults", "history", "undo", "pin", "archive", "forget", "set_egress", "set_active_vault", "set_breakglass_secrets", "lock_now"], "default": "status" },
+                    "action": { "type": "string", "enum": ["help", "status", "vaults", "history", "undo", "pin", "archive", "forget", "set_egress", "set_active_vault", "set_breakglass_secrets", "proposals", "approve_proposal", "reject_proposal", "set_write_policy", "set_read_policy", "lock_now"], "default": "status" },
                     "target_id": { "type": "string", "description": "Chunk ID (mem:xxxx) for pin/archive/forget, or transaction/override ID (tx:xxxx, ovr:xxxx, or 'last') for undo." },
                     "vault": { "type": "string", "description": "Target vault name (defaults to active vault)." },
                     "value": { "type": "string", "description": "For set_egress: 'local' or 'open'. For set_active_vault: vault name (e.g. 'personal' or 'shared'). For set_breakglass_secrets: 'on'/'true' or 'off'/'false'." }
@@ -330,7 +416,7 @@ impl ToolOutcome {
 
 async fn handle_tool_call(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     id: Value,
     params: Value,
 ) -> Value {
@@ -340,13 +426,13 @@ async fn handle_tool_call(
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
     let res: anyhow::Result<ToolOutcome> = match name {
-        "search_memory" => exec_search(state, caller, &args, false).await.map(ToolOutcome::text),
-        "search_archive" => exec_search(state, caller, &args, true).await.map(ToolOutcome::text),
-        "search_breakglass" => exec_breakglass_search(state, caller, &args).await,
-        "stage_note" => exec_stage(state, caller, &args).await.map(ToolOutcome::text),
-        "record_human_correction" => exec_correction(state, caller, &args).await.map(ToolOutcome::text),
-        "verify_claim" => exec_verify(state, caller, &args).await.map(ToolOutcome::text),
-        "brainrust_control" => exec_control(state, caller, &args).await.map(ToolOutcome::text),
+        "search_memory" => exec_search(state, req_ctx, &args, false).await.map(ToolOutcome::text),
+        "search_archive" => exec_search(state, req_ctx, &args, true).await.map(ToolOutcome::text),
+        "search_breakglass" => exec_breakglass_search(state, req_ctx, &args).await,
+        "stage_note" => exec_stage(state, req_ctx, &args).await.map(ToolOutcome::text),
+        "record_human_correction" => exec_correction(state, req_ctx, &args).await.map(ToolOutcome::text),
+        "verify_claim" => exec_verify(state, req_ctx, &args).await.map(ToolOutcome::text),
+        "brainrust_control" => exec_control(state, req_ctx, &args).await.map(ToolOutcome::text),
         unknown => Err(anyhow::anyhow!("Unknown tool: {unknown}")),
     };
 
@@ -373,10 +459,11 @@ async fn handle_tool_call(
 
 async fn exec_search(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
     include_cold: bool,
 ) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
@@ -395,8 +482,22 @@ async fn exec_search(
     if explicit_vault.map(|v| v.eq_ignore_ascii_case("all")).unwrap_or(include_cold) {
         let stats = state.list_all_vault_stats().await?;
         for vs in stats {
+            if !req_ctx.is_vault_visible_in_all(&vs.vault_name) {
+                continue;
+            }
             if vs.vault_kind == VaultKind::BreakGlass && !include_cold {
                 continue;
+            }
+            if vs.read_policy == ReadPolicy::ApprovalRequired && vs.vault_kind != VaultKind::BreakGlass {
+                let v_arc = state.get_or_open_vault(&vs.vault_name).await?;
+                let guard = v_arc.lock().await;
+                if !guard.has_valid_breakglass_lease()? {
+                    blocked_notes.push(format!(
+                        "Vault '{}' requires read approval (`read_policy = approval_required`); call `search_breakglass(vault=\"{}\")` to request temporary access.",
+                        vs.vault_name, vs.vault_name
+                    ));
+                    continue;
+                }
             }
             let v_arc = state.get_or_open_vault(&vs.vault_name).await?;
             let mut guard = v_arc.lock().await;
@@ -426,17 +527,33 @@ async fn exec_search(
             }
         }
     } else if let Some(vault_arg) = explicit_vault {
-        let v_arc = state.get_or_open_vault(vault_arg).await?;
+        let global_active = state.active_vault_name().await;
+        let target_vault = req_ctx.resolve_vault(Some(vault_arg), &global_active)?;
+        let v_arc = state.get_or_open_vault(&target_vault).await?;
         let mut guard = v_arc.lock().await;
+        if guard.read_policy() == ReadPolicy::ApprovalRequired
+            && guard.meta().vault_kind != VaultKind::BreakGlass
+            && !guard.has_valid_breakglass_lease()?
+        {
+            anyhow::bail!(
+                "Vault '{target_vault}' has read_policy = approval_required and is currently locked. Approve a temporary lease first."
+            );
+        }
         let r = guard
             .search(query, project, include_cold, top_k, caller, &state.models)
             .await?;
         responses.push(r);
     } else {
-        // Default hot search: search active vault + `shared` (when `shared` exists and differs).
-        let active = state.active_vault_name().await;
-        let mut targets = vec![active.clone()];
-        if !active.eq_ignore_ascii_case("shared")
+        // Default hot search: search user's private/active vault + scoped team vault (if any) + `shared`.
+        let global_active = state.active_vault_name().await;
+        let primary = req_ctx.default_vault(&global_active);
+        let mut targets = vec![primary.clone()];
+        if let Some(ref tv) = req_ctx.scoped_team_vault {
+            if !targets.iter().any(|t| t.eq_ignore_ascii_case(tv)) {
+                targets.push(tv.clone());
+            }
+        }
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case("shared"))
             && BrainRustConfig::vault_path(&state.data_dir, "shared")
                 .map(|p| p.exists())
                 .unwrap_or(false)
@@ -446,6 +563,15 @@ async fn exec_search(
         for target_vault in targets {
             let v_arc = state.get_or_open_vault(&target_vault).await?;
             let mut guard = v_arc.lock().await;
+            if guard.read_policy() == ReadPolicy::ApprovalRequired
+                && guard.meta().vault_kind != VaultKind::BreakGlass
+                && !guard.has_valid_breakglass_lease()?
+            {
+                blocked_notes.push(format!(
+                    "Vault '{target_vault}' requires read approval (`read_policy = approval_required`)."
+                ));
+                continue;
+            }
             match guard
                 .search(query, project, include_cold, top_k, caller, &state.models)
                 .await
@@ -476,25 +602,27 @@ async fn exec_search(
 
 async fn exec_breakglass_search(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
 ) -> anyhow::Result<ToolOutcome> {
+    let caller = &req_ctx.caller;
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing required argument 'query'"))?;
     let project = args.get("project").and_then(|v| v.as_str());
-    let vault_name = args
+    let raw_vault = args
         .get("vault")
         .and_then(|v| v.as_str())
         .unwrap_or("breakglass");
+    let vault_name = req_ctx.resolve_vault(Some(raw_vault), "breakglass")?;
     let top_k = args
         .get("top_k")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(6);
 
-    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let v_arc = state.get_or_open_vault(&vault_name).await?;
     let mut guard = v_arc.lock().await;
     match guard
         .search(query, project, true, top_k, caller, &state.models)
@@ -596,9 +724,10 @@ fn format_search_markdown(responses: &[SearchResponse], blocked_notes: &[String]
 
 async fn exec_stage(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
 ) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let content = args
         .get("content")
         .and_then(|v| v.as_str())
@@ -618,11 +747,8 @@ async fn exec_stage(
         .map(Temperature::from_str_lossy)
         .unwrap_or(Temperature::Hot);
     let evidence = args.get("evidence").and_then(|v| v.as_str());
-    let default_vault = state.active_vault_name().await;
-    let vault_name = args
-        .get("vault")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&default_vault);
+    let global_active = state.active_vault_name().await;
+    let vault_name = req_ctx.resolve_vault(args.get("vault").and_then(|v| v.as_str()), &global_active)?;
 
     let ctx = ChunkContext {
         project_id: project.to_string(),
@@ -634,8 +760,37 @@ async fn exec_stage(
         ..Default::default()
     };
 
-    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let v_arc = state.get_or_open_vault(&vault_name).await?;
     let mut guard = v_arc.lock().await;
+
+    if req_ctx.role != CallerRole::Admin {
+        match guard.write_policy() {
+            WritePolicy::AdminOnly => {
+                anyhow::bail!(
+                    "Vault '{vault_name}' has write_policy = admin_only; only administrators can write to it."
+                );
+            }
+            WritePolicy::Propose => {
+                let prop = guard.create_proposal(
+                    &NewProposal {
+                        action: "stage_note".to_string(),
+                        project_id: project.to_string(),
+                        content: content.to_string(),
+                        wrong_fact: None,
+                        trust_tier: tier.as_str().to_string(),
+                        temperature: temp.as_str().to_string(),
+                    },
+                    caller,
+                )?;
+                return Ok(format!(
+                    "Submitted proposal `{}` to vault `{}` (project `{}`) for Admin approval (status: pending). An administrator can approve it in the BrainRust Web GUI or via `brainrust_control(action=\"approve_proposal\", target_id=\"{}\", vault=\"{}\")`.{}",
+                    prop.prop_id, vault_name, project, prop.prop_id, vault_name, AGENT_DISCOVERY_HINT
+                ));
+            }
+            WritePolicy::Open => {}
+        }
+    }
+
     let outcome = guard
         .stage_note_verified(
             content,
@@ -670,9 +825,10 @@ async fn exec_stage(
 
 async fn exec_correction(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
 ) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let wrong_fact = args
         .get("wrong_fact")
         .and_then(|v| v.as_str())
@@ -685,14 +841,40 @@ async fn exec_correction(
         .get("project")
         .and_then(|v| v.as_str())
         .unwrap_or("default");
-    let default_vault = state.active_vault_name().await;
-    let vault_name = args
-        .get("vault")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&default_vault);
+    let global_active = state.active_vault_name().await;
+    let vault_name = req_ctx.resolve_vault(args.get("vault").and_then(|v| v.as_str()), &global_active)?;
 
-    let v_arc = state.get_or_open_vault(vault_name).await?;
+    let v_arc = state.get_or_open_vault(&vault_name).await?;
     let mut guard = v_arc.lock().await;
+
+    if req_ctx.role != CallerRole::Admin {
+        match guard.write_policy() {
+            WritePolicy::AdminOnly => {
+                anyhow::bail!(
+                    "Vault '{vault_name}' has write_policy = admin_only; only administrators can record corrections."
+                );
+            }
+            WritePolicy::Propose => {
+                let prop = guard.create_proposal(
+                    &NewProposal {
+                        action: "record_human_correction".to_string(),
+                        project_id: project.to_string(),
+                        content: corrected_fact.to_string(),
+                        wrong_fact: Some(wrong_fact.to_string()),
+                        trust_tier: "tier_a".to_string(),
+                        temperature: "hot".to_string(),
+                    },
+                    caller,
+                )?;
+                return Ok(format!(
+                    "Submitted correction proposal `{}` to vault `{}` (project `{}`) for Admin approval (status: pending). An administrator can approve it in the BrainRust Web GUI or via `brainrust_control(action=\"approve_proposal\", target_id=\"{}\", vault=\"{}\")`.{}",
+                    prop.prop_id, vault_name, project, prop.prop_id, vault_name, AGENT_DISCOVERY_HINT
+                ));
+            }
+            WritePolicy::Open => {}
+        }
+    }
+
     let corr = guard
         .record_human_correction(wrong_fact, corrected_fact, project, caller, &state.models)
         .await?;
@@ -711,20 +893,18 @@ async fn exec_correction(
 
 async fn exec_verify(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
 ) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let claim = args
         .get("claim")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing required argument 'claim'"))?;
     let project = args.get("project").and_then(|v| v.as_str());
     let explicit_evidence = args.get("evidence").and_then(|v| v.as_str());
-    let default_vault = state.active_vault_name().await;
-    let vault_arg = args
-        .get("vault")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&default_vault);
+    let global_active = state.active_vault_name().await;
+    let raw_vault = args.get("vault").and_then(|v| v.as_str());
 
     let mut evidence_chunks = Vec::new();
     let mut cited_lines = Vec::new();
@@ -732,15 +912,16 @@ async fn exec_verify(
     if let Some(ev) = explicit_evidence {
         evidence_chunks.push(ev.to_string());
     } else {
-        let vault_names = if vault_arg.eq_ignore_ascii_case("all") {
+        let vault_names = if raw_vault.is_some_and(|v| v.eq_ignore_ascii_case("all")) {
             state
                 .list_all_vault_stats()
                 .await?
                 .into_iter()
+                .filter(|s| req_ctx.is_vault_visible_in_all(&s.vault_name))
                 .map(|s| s.vault_name)
                 .collect()
         } else {
-            vec![vault_arg.to_string()]
+            vec![req_ctx.resolve_vault(raw_vault, &global_active)?]
         };
 
         for vname in vault_names {
@@ -794,24 +975,22 @@ async fn exec_verify(
 
 async fn exec_control(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     args: &Value,
 ) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("status");
-    let default_vault = state.active_vault_name().await;
-    let vault_name = args
-        .get("vault")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&default_vault);
+    let global_active = state.active_vault_name().await;
+    let vault_name = req_ctx.resolve_vault(args.get("vault").and_then(|v| v.as_str()), &global_active)?;
 
     match action {
         "help" => render_help_guide(state, caller).await,
-        "status" | "vaults" => render_control_card(state, caller).await,
+        "status" | "vaults" => render_control_card(state, req_ctx).await,
         "history" => {
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let guard = v_arc.lock().await;
             let entries = guard.list_mutations(12)?;
             if entries.is_empty() {
@@ -834,7 +1013,7 @@ async fn exec_control(
         }
         "undo" => {
             let target = args.get("target_id").and_then(|v| v.as_str());
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let mut guard = v_arc.lock().await;
             let res = guard.undo_mutation(target, caller)?;
             Ok(format!(
@@ -853,7 +1032,7 @@ async fn exec_control(
                 .get("target_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing target_id for pin"))?;
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let guard = v_arc.lock().await;
             let count = guard.pin_chunk(cid, caller)?;
             Ok(format!("Pinned `{cid}` as Tier A hot memory in `{vault_name}` (updated {count} row)."))
@@ -863,7 +1042,7 @@ async fn exec_control(
                 .get("target_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing target_id for archive"))?;
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let guard = v_arc.lock().await;
             let count = guard.archive_chunk(cid, caller)?;
             Ok(format!("Moved `{cid}` to Cold Archive in `{vault_name}` (updated {count} row)."))
@@ -873,18 +1052,23 @@ async fn exec_control(
                 .get("target_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing target_id for forget"))?;
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let guard = v_arc.lock().await;
             guard.tombstone_chunk(cid, "user_forget_command", caller)?;
             Ok(format!("Tombstoned `{cid}` in `{vault_name}`. It will no longer appear in retrievals."))
         }
         "set_egress" => {
+            if req_ctx.role != CallerRole::Admin
+                && req_ctx.private_vault.as_deref() != Some(vault_name.as_str())
+            {
+                anyhow::bail!("Only administrators can change egress policy on shared/team vaults.");
+            }
             let val = args
                 .get("value")
                 .and_then(|v| v.as_str())
                 .unwrap_or("local");
             let lock_local = matches!(val.to_ascii_lowercase().as_str(), "local" | "true" | "lock");
-            let v_arc = state.get_or_open_vault(vault_name).await?;
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
             let mut guard = v_arc.lock().await;
             guard.set_local_inference_only(lock_local)?;
             Ok(format!(
@@ -892,6 +1076,12 @@ async fn exec_control(
             ))
         }
         "set_active_vault" => {
+            if req_ctx.private_vault.is_some() && req_ctx.role != CallerRole::Admin {
+                anyhow::bail!(
+                    "In multi-user LDAP mode, your private vault is automatically `{}`. Pass `vault` explicitly on tool calls to target `shared` or your team vault.",
+                    req_ctx.private_vault.as_deref().unwrap_or("personal")
+                );
+            }
             let target = args
                 .get("value")
                 .or_else(|| args.get("vault"))
@@ -902,6 +1092,9 @@ async fn exec_control(
             Ok(format!("Switched default active vault to `{clean}`."))
         }
         "set_breakglass_secrets" => {
+            if req_ctx.role != CallerRole::Admin {
+                anyhow::bail!("Only administrators can modify Break-Glass secret storage policy.");
+            }
             let val = args
                 .get("value")
                 .and_then(|v| v.as_str())
@@ -914,6 +1107,105 @@ async fn exec_control(
             Ok(format!(
                 "Set `allow_breakglass_secrets = {enabled}` for Break-Glass vaults."
             ))
+        }
+        "proposals" => {
+            let target_v = args
+                .get("vault")
+                .and_then(|v| v.as_str())
+                .map(|v| req_ctx.resolve_vault(Some(v), "shared"))
+                .transpose()?
+                .unwrap_or_else(|| "shared".to_string());
+            let v_arc = state.get_or_open_vault(&target_v).await?;
+            let guard = v_arc.lock().await;
+            let list = guard.list_proposals(Some("pending"), 25)?;
+            if list.is_empty() {
+                return Ok(format!("No pending knowledge proposals in vault `{target_v}`."));
+            }
+            let mut out = format!(
+                "### Pending Knowledge Proposals (vault: `{target_v}`)\n\
+                 | Prop ID | Proposer | Action | Project | Content |\n\
+                 |---|---|---|---|---|\n"
+            );
+            for p in list {
+                let preview: String = p.content.chars().take(80).collect();
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | `{}` | {} |\n",
+                    p.prop_id, p.proposer_user_id, p.action, p.project_id, preview
+                ));
+            }
+            out.push_str("\nAdmins: approve with `brainrust_control(action=\"approve_proposal\", target_id=\"prop:...\", vault=\"...\")` or in the BrainRust Web GUI.");
+            Ok(out)
+        }
+        "approve_proposal" => {
+            if req_ctx.role != CallerRole::Admin {
+                anyhow::bail!("Only administrators can approve knowledge proposals.");
+            }
+            let prop_id = args
+                .get("target_id")
+                .or_else(|| args.get("value"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing target_id (prop:...) for approve_proposal"))?;
+            let target_v = args
+                .get("vault")
+                .and_then(|v| v.as_str())
+                .map(|v| req_ctx.resolve_vault(Some(v), "shared"))
+                .transpose()?
+                .unwrap_or_else(|| "shared".to_string());
+            let v_arc = state.get_or_open_vault(&target_v).await?;
+            let mut guard = v_arc.lock().await;
+            let res = guard
+                .approve_proposal(prop_id, args.get("value").and_then(|v| v.as_str()), caller, &state.models)
+                .await?;
+            Ok(format!(
+                "Approved proposal `{}` in `{target_v}` (committed tx `{}`).",
+                res.proposal.prop_id,
+                res.committed_tx_id.as_deref().unwrap_or("none")
+            ))
+        }
+        "reject_proposal" => {
+            if req_ctx.role != CallerRole::Admin {
+                anyhow::bail!("Only administrators can reject knowledge proposals.");
+            }
+            let prop_id = args
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing target_id (prop:...) for reject_proposal"))?;
+            let target_v = args
+                .get("vault")
+                .and_then(|v| v.as_str())
+                .map(|v| req_ctx.resolve_vault(Some(v), "shared"))
+                .transpose()?
+                .unwrap_or_else(|| "shared".to_string());
+            let v_arc = state.get_or_open_vault(&target_v).await?;
+            let guard = v_arc.lock().await;
+            let p = guard.reject_proposal(prop_id, args.get("value").and_then(|v| v.as_str()), caller)?;
+            Ok(format!("Rejected proposal `{}` in `{target_v}`.", p.prop_id))
+        }
+        "set_write_policy" => {
+            if req_ctx.role != CallerRole::Admin
+                && req_ctx.private_vault.as_deref() != Some(vault_name.as_str())
+            {
+                anyhow::bail!("Only administrators can change write_policy on shared/team vaults.");
+            }
+            let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("open");
+            let policy = WritePolicy::from_str_lossy(val);
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
+            let guard = v_arc.lock().await;
+            guard.set_write_policy(policy, caller)?;
+            Ok(format!("Set `write_policy = {}` on vault `{vault_name}`.", policy.as_str()))
+        }
+        "set_read_policy" => {
+            if req_ctx.role != CallerRole::Admin
+                && req_ctx.private_vault.as_deref() != Some(vault_name.as_str())
+            {
+                anyhow::bail!("Only administrators can change read_policy on shared/team vaults.");
+            }
+            let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("open");
+            let policy = ReadPolicy::from_str_lossy(val);
+            let v_arc = state.get_or_open_vault(&vault_name).await?;
+            let guard = v_arc.lock().await;
+            guard.set_read_policy(policy, caller)?;
+            Ok(format!("Set `read_policy = {}` on vault `{vault_name}`.", policy.as_str()))
         }
         "lock_now" => {
             let stats = state.list_all_vault_stats().await?;
@@ -933,35 +1225,47 @@ async fn exec_control(
     }
 }
 
-async fn render_control_card(state: &McpState, caller: &CallerContext) -> anyhow::Result<String> {
+async fn render_control_card(state: &McpState, req_ctx: &McpRequestContext) -> anyhow::Result<String> {
+    let caller = &req_ctx.caller;
     let cfg = state.config.read().await.clone();
-    let active = cfg.active_vault.clone();
-    let stats = state.list_all_vault_stats().await?;
+    let active = req_ctx.default_vault(&cfg.active_vault);
+    let stats: Vec<_> = state
+        .list_all_vault_stats()
+        .await?
+        .into_iter()
+        .filter(|s| req_ctx.is_vault_visible_in_all(&s.vault_name))
+        .collect();
     let mut out = format!(
         "## BrainRust Memory Control (`/brainrust`)\n\
          - **Active Vault**: `{active}`\n\
          - **Break-Glass Secret Storage**: `{}`\n\
          - **Local Web GUI & Settings**: `http://127.0.0.1:{}/`\n\
-         - **Caller**: agent=`{}` user=`{}` locality=`{}`\n\n\
-         | Vault | Kind | Local-Only | Hot | Cold | Tombstoned | Overrides | Files |\n\
+         - **Caller**: agent=`{}` user=`{}` role=`{}` locality=`{}`{}\n\n\
+         | Vault | Kind | Write | Read | Local-Only | Hot | Cold | Pending Proposals |\n\
          |---|---|---|---|---|---|---|---|\n",
         cfg.allow_breakglass_secrets,
         cfg.http_port,
         caller.agent_id,
         caller.user_id,
-        caller.inference_locality.as_str()
+        req_ctx.role.as_str(),
+        caller.inference_locality.as_str(),
+        req_ctx
+            .scoped_team_vault
+            .as_deref()
+            .map(|t| format!(" team=`{t}`"))
+            .unwrap_or_default()
     );
     for s in stats {
         out.push_str(&format!(
             "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
             s.vault_name,
             s.vault_kind.as_str(),
+            s.write_policy.as_str(),
+            s.read_policy.as_str(),
             s.local_inference_only,
             s.active_hot_chunks,
             s.active_cold_chunks,
-            s.tombstoned_chunks,
-            s.human_overrides,
-            s.manifest_files
+            s.pending_proposals
         ));
     }
     out.push_str(
@@ -1026,7 +1330,7 @@ async fn render_help_guide(state: &McpState, caller: &CallerContext) -> anyhow::
 
 async fn handle_prompt_get(
     state: &McpState,
-    caller: &CallerContext,
+    req_ctx: &McpRequestContext,
     id: Value,
     params: Value,
 ) -> Value {
@@ -1055,11 +1359,18 @@ async fn handle_prompt_get(
         ["egress", val] => json!({ "action": "set_egress", "value": val }),
         ["vault", name] | ["use", name] => json!({ "action": "set_active_vault", "value": name }),
         ["secrets", val] => json!({ "action": "set_breakglass_secrets", "value": val }),
+        ["proposals"] => json!({ "action": "proposals" }),
+        ["approve", prop_id] | ["approve_proposal", prop_id] => {
+            json!({ "action": "approve_proposal", "target_id": prop_id })
+        }
+        ["reject", prop_id] | ["reject_proposal", prop_id] => {
+            json!({ "action": "reject_proposal", "target_id": prop_id })
+        }
         ["lock_now"] | ["lock-now"] => json!({ "action": "lock_now" }),
         _ => json!({ "action": "status" }),
     };
 
-    match exec_control(state, caller, &args).await {
+    match exec_control(state, req_ctx, &args).await {
         Ok(card) => JsonRpcResp::ok(
             id,
             json!({

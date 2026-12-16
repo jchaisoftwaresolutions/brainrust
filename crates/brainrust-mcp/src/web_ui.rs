@@ -9,7 +9,7 @@ use axum::{
 use brainrust_core::{
     hash_breakglass_passphrase, sanitize_vault_name, validate_ip_allowlist_entry,
     verify_breakglass_passphrase, CallerContext, ChunkContext, ExportFormat, InferenceLocality,
-    SectionAction, Temperature, TrustTier, VaultKind, VerifierConfig,
+    ReadPolicy, SectionAction, Temperature, TrustTier, VaultKind, VerifierConfig, WritePolicy,
 };
 use brainrust_ingest::{discover_mempalace_path, import_mempalace, MemPalaceImportOptions};
 use chrono::Utc;
@@ -28,6 +28,10 @@ pub fn web_ui_routes() -> Router<Arc<McpState>> {
         .route("/api/v1/overview", get(overview_handler))
         .route("/api/v1/vaults", post(vaults_post_handler))
         .route("/api/v1/vaults/{name}/egress", post(egress_post_handler))
+        .route("/api/v1/vaults/{name}/policy", post(vault_policy_post_handler))
+        .route("/api/v1/proposals", get(proposals_list_handler))
+        .route("/api/v1/proposals/approve", post(proposals_approve_handler))
+        .route("/api/v1/proposals/reject", post(proposals_reject_handler))
         .route("/api/v1/search", post(search_handler))
         .route("/api/v1/stage", post(stage_handler))
         .route("/api/v1/correction", post(correction_handler))
@@ -679,6 +683,7 @@ async fn settings_get_handler(
         "http_host": cfg.http_host,
         "http_port": cfg.http_port,
         "allow_breakglass_secrets": cfg.allow_breakglass_secrets,
+        "trust_openwebui_headers": cfg.trust_openwebui_headers,
         "headless_mode": cfg.headless_mode,
         "has_auth_token": has_auth_token,
         "allowed_ips": cfg.allowed_ips,
@@ -704,6 +709,8 @@ struct SettingsPatchReq {
     http_port: Option<u16>,
     #[serde(default)]
     allow_breakglass_secrets: Option<bool>,
+    #[serde(default)]
+    trust_openwebui_headers: Option<bool>,
     #[serde(default)]
     allowed_ips: Option<Vec<String>>,
     #[serde(default)]
@@ -818,6 +825,9 @@ async fn settings_post_handler(
 
         if let Some(ips) = validated_ips {
             cfg.allowed_ips = ips;
+        }
+        if let Some(trust) = body.trust_openwebui_headers {
+            cfg.trust_openwebui_headers = trust;
         }
         if body.clear_auth_token == Some(true) {
             cfg.auth_token = None;
@@ -1189,6 +1199,125 @@ async fn snapshots_delete_handler(
     }
     match state.delete_snapshot(&vault, &body.snap_id).await {
         Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct VaultPolicyReq {
+    #[serde(default)]
+    write_policy: Option<String>,
+    #[serde(default)]
+    read_policy: Option<String>,
+}
+
+async fn vault_policy_post_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<VaultPolicyReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Ok(v_arc) = state.get_or_open_vault(&name).await else {
+        return err_resp(StatusCode::NOT_FOUND, "Vault not found");
+    };
+    let caller = gui_caller();
+    let guard = v_arc.lock().await;
+    if let Some(wp) = body.write_policy.as_deref() {
+        if let Err(e) = guard.set_write_policy(WritePolicy::from_str_lossy(wp), &caller) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+    if let Some(rp) = body.read_policy.as_deref() {
+        if let Err(e) = guard.set_read_policy(ReadPolicy::from_str_lossy(rp), &caller) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "write_policy": guard.write_policy(),
+        "read_policy": guard.read_policy()
+    }))
+    .into_response()
+}
+
+async fn proposals_list_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let stats = match state.list_all_vault_stats().await {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut proposals = Vec::new();
+    for vs in stats {
+        if let Ok(v_arc) = state.get_or_open_vault(&vs.vault_name).await {
+            let guard = v_arc.lock().await;
+            if let Ok(list) = guard.list_proposals(None, 50) {
+                proposals.extend(list);
+            }
+        }
+    }
+    proposals.sort_by(|a, b| {
+        let a_pend = a.status == "pending";
+        let b_pend = b.status == "pending";
+        b_pend
+            .cmp(&a_pend)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    Json(json!({ "proposals": proposals })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ProposalDecisionReq {
+    vault: String,
+    prop_id: String,
+    #[serde(default)]
+    review_note: Option<String>,
+}
+
+async fn proposals_approve_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<ProposalDecisionReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Ok(v_arc) = state.get_or_open_vault(&body.vault).await else {
+        return err_resp(StatusCode::NOT_FOUND, "Vault not found");
+    };
+    let caller = gui_caller();
+    let mut guard = v_arc.lock().await;
+    match guard
+        .approve_proposal(&body.prop_id, body.review_note.as_deref(), &caller, &state.models)
+        .await
+    {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn proposals_reject_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<ProposalDecisionReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Ok(v_arc) = state.get_or_open_vault(&body.vault).await else {
+        return err_resp(StatusCode::NOT_FOUND, "Vault not found");
+    };
+    let caller = gui_caller();
+    let guard = v_arc.lock().await;
+    match guard.reject_proposal(&body.prop_id, body.review_note.as_deref(), &caller) {
+        Ok(p) => Json(p).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

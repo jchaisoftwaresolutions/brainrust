@@ -1,4 +1,5 @@
 use crate::crypto_vfs::{init_sqlite_extensions, register_vault_key, VFS_NAME};
+use crate::governance::{ensure_schema_v3, ReadPolicy, WritePolicy};
 use crate::embeddings::MemoryModels;
 use crate::sanitation::{
     chunk_sanitized_text, sanitize_text_with_policy, ChunkContext, SanitationOutcome,
@@ -177,6 +178,9 @@ pub struct VaultStats {
     pub tombstoned_chunks: i64,
     pub human_overrides: i64,
     pub manifest_files: i64,
+    pub write_policy: WritePolicy,
+    pub read_policy: ReadPolicy,
+    pub pending_proposals: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -340,6 +344,7 @@ impl Vault {
             Self::run_migration_001(&conn, init_meta)?;
         }
         Self::ensure_schema_v2(&conn)?;
+        ensure_schema_v3(&conn)?;
 
         let meta = Self::read_meta(&conn)?;
         if meta.vector_dims != init_meta.vector_dims {
@@ -378,6 +383,7 @@ impl Vault {
         )?;
         let meta = Self::read_meta(&conn)?;
         Self::ensure_schema_v2(&conn)?;
+        ensure_schema_v3(&conn)?;
         Ok(Self {
             path: path.to_path_buf(),
             conn,
@@ -1931,6 +1937,7 @@ impl Vault {
         let manifest_files: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM file_manifest", [], |r| r.get(0))?;
+        let pending_proposals = self.pending_proposals_count().unwrap_or(0);
 
         Ok(VaultStats {
             vault_name: self.meta.vault_name.clone(),
@@ -1944,6 +1951,9 @@ impl Vault {
             tombstoned_chunks,
             human_overrides,
             manifest_files,
+            write_policy: self.write_policy(),
+            read_policy: self.read_policy(),
+            pending_proposals,
         })
     }
 

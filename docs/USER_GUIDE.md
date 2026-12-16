@@ -215,3 +215,20 @@ In addition to per-edit transaction undo (`/brainrust undo`), BrainRust automati
   brainrust snapshots rollback 7d --vault personal
   brainrust snapshots rollback snap:20261208T120000Z-a1b2c3 --vault personal
   ```
+
+---
+
+## 9. Enterprise Multi-User LDAP (Open WebUI), Team Silos & Admin Approval
+
+BrainRust stays zero-friction for solo/homelab installs by default (`trust_openwebui_headers = false`), and scales cleanly to LDAP-authenticated Open WebUI deployments:
+
+1. **Enable LDAP Identity Forwarding**:
+   - On Open WebUI, set `ENABLE_FORWARD_USER_INFO_HEADERS=true`.
+   - In BrainRust **Settings & Quick Setup** (`/?tab=settings`), restrict `/mcp` to your Open WebUI host via **Allowed IPs** and/or **MCP Bearer Auth**, then enable **Enterprise LDAP Mode** (`trust_openwebui_headers = true`).
+   - Each signed-in LDAP user's `personal` calls automatically route to their own isolated `user_<slug>.brvault` — no other user can read or write it.
+2. **Department / Team Silos via Open WebUI Groups**:
+   - Add a scoped MCP tool server in Open WebUI pointing to `http://<HOST_IP>:8765/mcp?team=engineering` and restrict its **Access** to the Open WebUI **Engineering** group.
+   - Members automatically search & write to `team_engineering.brvault`, while non-members cannot see or query it.
+3. **Per-Vault Write & Read Governance**:
+   - In **Vaults & AI Access**, every vault defaults to `write_policy = open` and `read_policy = open` (with `breakglass` defaulting to `approval_required`).
+   - Switch `shared` (or any team vault) to **`propose`** so non-admin additions/corrections queue as encrypted **`prop:...`** proposals for Admins to approve or reject in the Web GUI or in chat (`/brainrust proposals`, `/brainrust approve prop:...`).

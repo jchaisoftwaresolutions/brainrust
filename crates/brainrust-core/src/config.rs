@@ -110,6 +110,11 @@ pub struct BrainRustConfig {
     /// Allow explicit credential/password storage inside `BreakGlass` vaults (default: true).
     #[serde(default = "default_true")]
     pub allow_breakglass_secrets: bool,
+    /// Enterprise / LDAP mode: trust forwarded Open WebUI user identity headers
+    /// (`X-OpenWebUI-User-Email`, `X-OpenWebUI-User-Id`, `X-OpenWebUI-User-Role`).
+    /// Only enable when `allowed_ips` and/or `auth_token` restricts `/mcp` to your Open WebUI host.
+    #[serde(default)]
+    pub trust_openwebui_headers: bool,
     #[serde(default)]
     pub embedder: EmbedderConfig,
     #[serde(default)]
@@ -140,6 +145,7 @@ impl Default for BrainRustConfig {
             breakglass_passphrase_hash: None,
             headless_mode: false,
             allow_breakglass_secrets: true,
+            trust_openwebui_headers: false,
             embedder: EmbedderConfig::default(),
             verifier: None,
         }
@@ -246,6 +252,60 @@ pub fn sanitize_vault_name(name: &str) -> Result<String> {
         );
     }
     Ok(trimmed.to_string())
+}
+
+/// Derive a deterministic, safe private vault name (`user_<slug>`) for an LDAP/Open WebUI user ID or email.
+pub fn private_vault_name_for_user(user_id: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_underscore = false;
+    for ch in user_id.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !slug.is_empty() {
+            slug.push('_');
+            prev_underscore = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let clean = slug.trim_matches('_');
+    if clean.is_empty() {
+        "user_unknown".to_string()
+    } else if clean.starts_with("user_") {
+        clean.to_string()
+    } else {
+        format!("user_{clean}")
+    }
+}
+
+/// Normalize an Open WebUI `?team=<name>` query parameter into a scoped team vault (`team_<slug>`).
+pub fn team_vault_name_for_scope(raw: &str) -> Result<String> {
+    let mut slug = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            slug.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !slug.is_empty() {
+            slug.push('_');
+            prev_underscore = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let clean = slug.trim_matches('_');
+    if clean.is_empty() {
+        anyhow::bail!("Team scope name cannot be empty");
+    }
+    let prefixed = if clean.starts_with("team_") {
+        clean.to_string()
+    } else {
+        format!("team_{clean}")
+    };
+    sanitize_vault_name(&prefixed)
 }
 
 fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {

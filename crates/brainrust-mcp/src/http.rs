@@ -1,9 +1,9 @@
-use crate::protocol::handle_jsonrpc_payload;
+use crate::protocol::{handle_jsonrpc_payload, McpRequestContext};
 use crate::state::McpState;
 use crate::web_ui::web_ui_routes;
 use anyhow::Result;
 use axum::{
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{
@@ -13,7 +13,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use brainrust_core::{is_ip_allowed, CallerContext, InferenceLocality};
+use brainrust_core::{
+    is_ip_allowed, private_vault_name_for_user, sanitize_vault_name, team_vault_name_for_scope,
+    CallerContext, CallerRole, InferenceLocality,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -119,30 +123,91 @@ async fn authorize_if_configured(state: &McpState, headers: &HeaderMap) -> bool 
     auth.strip_prefix("Bearer ").is_some_and(|tok| tok == expected)
 }
 
-fn caller_from_headers(headers: &HeaderMap) -> CallerContext {
-    let user_id = headers
-        .get("x-user-id")
+#[derive(Debug, Default, Deserialize)]
+struct McpScopeQuery {
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
+    vault: Option<String>,
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("local")
-        .to_string();
-    let agent_id = headers
-        .get("x-agent-name")
-        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn request_context_from_headers(
+    headers: &HeaderMap,
+    scope: &McpScopeQuery,
+    trust_openwebui_headers: bool,
+) -> McpRequestContext {
+    let agent_id = header_str(headers, "x-agent-name")
         .unwrap_or("http-client")
         .to_string();
-    let locality_hdr = headers
-        .get("x-inference-locality")
-        .or_else(|| headers.get("x-model-locality"))
-        .and_then(|v| v.to_str().ok());
-    CallerContext {
-        user_id,
-        agent_id,
-        inference_locality: InferenceLocality::from_header(locality_hdr),
+    let locality_hdr =
+        header_str(headers, "x-inference-locality").or_else(|| header_str(headers, "x-model-locality"));
+
+    let scoped_team_vault = if let Some(team) = scope.team.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        team_vault_name_for_scope(team).ok()
+    } else if let Some(v) = scope.vault.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sanitize_vault_name(v).ok()
+    } else {
+        None
+    };
+
+    if trust_openwebui_headers {
+        let owui_identity = header_str(headers, "x-openwebui-user-email")
+            .or_else(|| header_str(headers, "x-openwebui-user-id"))
+            .or_else(|| header_str(headers, "x-openwebui-user-name"));
+        let user_id = owui_identity
+            .or_else(|| header_str(headers, "x-user-id"))
+            .unwrap_or("local")
+            .to_string();
+        let role_hdr = header_str(headers, "x-openwebui-user-role")
+            .or_else(|| header_str(headers, "x-user-role"));
+        let role = if owui_identity.is_some() || role_hdr.is_some() {
+            CallerRole::from_header(role_hdr)
+        } else {
+            CallerRole::Admin
+        };
+        let private_vault = if owui_identity.is_some() && !user_id.eq_ignore_ascii_case("local") {
+            Some(private_vault_name_for_user(&user_id))
+        } else {
+            None
+        };
+        McpRequestContext {
+            caller: CallerContext {
+                user_id,
+                agent_id,
+                inference_locality: InferenceLocality::from_header(locality_hdr),
+            },
+            role,
+            private_vault,
+            scoped_team_vault,
+        }
+    } else {
+        let user_id = header_str(headers, "x-user-id")
+            .unwrap_or("local")
+            .to_string();
+        McpRequestContext {
+            caller: CallerContext {
+                user_id,
+                agent_id,
+                inference_locality: InferenceLocality::from_header(locality_hdr),
+            },
+            role: CallerRole::Admin,
+            private_vault: None,
+            scoped_team_vault,
+        }
     }
 }
 
 async fn mcp_post_handler(
     State(state): State<Arc<McpState>>,
+    Query(scope): Query<McpScopeQuery>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
@@ -158,9 +223,10 @@ async fn mcp_post_handler(
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let caller = caller_from_headers(&headers);
+    let trust_owui = state.config.read().await.trust_openwebui_headers;
+    let req_ctx = request_context_from_headers(&headers, &scope, trust_owui);
 
-    let outcome = handle_jsonrpc_payload(&state, &caller, payload, existing_sid.as_deref()).await;
+    let outcome = handle_jsonrpc_payload(&state, &req_ctx, payload, existing_sid.as_deref()).await;
 
     let mut resp = match outcome.body {
         Some(body) => (StatusCode::OK, Json(body)).into_response(),
@@ -945,5 +1011,288 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g2_json["total_hot_chunks"], 0);
+    }
+
+    async fn post_mcp_as(
+        app: &Router,
+        uri: &str,
+        email: &str,
+        role: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-agent-name", "openwebui")
+            .header("x-openwebui-user-email", email)
+            .header("x-openwebui-user-role", role)
+            .header("x-inference-locality", "local")
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        (st, json)
+    }
+
+    #[tokio::test]
+    async fn enterprise_ldap_isolation_team_scopes_and_admin_proposals() {
+        let dir = TempDir::new().unwrap();
+        let (key, _) = generate_new_master_key().unwrap();
+        let mut cfg = BrainRustConfig {
+            embedder: EmbedderConfig::DeterministicHash { vector_dims: 384 },
+            trust_openwebui_headers: true,
+            ..Default::default()
+        };
+        let gui_tok = cfg.ensure_gui_token();
+        let models = Arc::new(MemoryModels::deterministic(384));
+        let state = Arc::new(McpState::new(dir.path().to_path_buf(), key, cfg, models).unwrap());
+        state.ensure_standard_vaults().await.unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Default policy: Alice writes to her private vault AND to shared directly
+        let (st, r1) = post_mcp_as(
+            &app,
+            "/mcp",
+            "alice@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "stage_note",
+                    "arguments": { "content": "ALICE_PRIVATE_SECRET_NOTE: Q4 draft roadmap." }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r1["result"]["isError"], false);
+        assert!(r1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("user_alice_acme_com"));
+
+        // Bob cannot see Alice's private note via default search, archive(all), or explicit vault targeting
+        let (_, bob_search) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_archive",
+                    "arguments": { "query": "ALICE_PRIVATE_SECRET_NOTE", "vault": "all" }
+                }
+            }),
+        )
+        .await;
+        assert!(!bob_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ALICE_PRIVATE_SECRET_NOTE"));
+
+        let (_, bob_explicit) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_memory",
+                    "arguments": { "query": "roadmap", "vault": "user_alice_acme_com" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bob_explicit["result"]["isError"], true);
+        assert!(bob_explicit["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Access denied"));
+
+        // 2. Scoped team endpoint `/mcp?team=engineering` isolates team_engineering from unscoped Bob
+        let (_, eng_write) = post_mcp_as(
+            &app,
+            "/mcp?team=engineering",
+            "alice@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "stage_note",
+                    "arguments": { "vault": "team", "content": "ENG_INTERNAL: Cluster runs on Rust 1.89." }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(eng_write["result"]["isError"], false);
+
+        let (_, bob_unscoped_eng) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_memory",
+                    "arguments": { "query": "ENG_INTERNAL", "vault": "team_engineering" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bob_unscoped_eng["result"]["isError"], true);
+
+        let (_, bob_scoped_eng) = post_mcp_as(
+            &app,
+            "/mcp?team=engineering",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_memory",
+                    "arguments": { "query": "ENG_INTERNAL" }
+                }
+            }),
+        )
+        .await;
+        assert!(bob_scoped_eng["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ENG_INTERNAL"));
+
+        // 3. Configure `shared` write_policy = propose -> Alice's write queues as proposal until Admin approves
+        let pol_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/vaults/shared/policy")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({ "write_policy": "propose" })).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(pol_req).await.unwrap().status(), StatusCode::OK);
+
+        let (_, alice_prop) = post_mcp_as(
+            &app,
+            "/mcp",
+            "alice@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "stage_note",
+                    "arguments": {
+                        "vault": "shared",
+                        "project": "policy",
+                        "content": "SHARED_APPROVED_RULE: Two reviewers required for prod deploys."
+                    }
+                }
+            }),
+        )
+        .await;
+        let prop_text = alice_prop["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(prop_text.contains("Submitted proposal `prop:"));
+
+        // Extract prop_id
+        let prop_id = prop_text
+            .split('`')
+            .find(|s| s.starts_with("prop:"))
+            .unwrap()
+            .to_string();
+
+        // Not yet visible in shared search before approval
+        let (_, before_appr) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "search_memory", "arguments": { "query": "SHARED_APPROVED_RULE" } }
+            }),
+        )
+        .await;
+        assert!(!before_appr["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SHARED_APPROVED_RULE"));
+
+        // Non-admin Bob cannot approve it
+        let (_, bob_try_appr) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "brainrust_control",
+                    "arguments": { "action": "approve_proposal", "target_id": prop_id, "vault": "shared" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bob_try_appr["result"]["isError"], true);
+
+        // Admin approves via MCP chat -> immediately searchable by Bob!
+        let (_, admin_appr) = post_mcp_as(
+            &app,
+            "/mcp",
+            "admin@acme.com",
+            "admin",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "brainrust_control",
+                    "arguments": { "action": "approve_proposal", "target_id": prop_id, "vault": "shared" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(admin_appr["result"]["isError"], false);
+
+        let (_, after_appr) = post_mcp_as(
+            &app,
+            "/mcp",
+            "bob@acme.com",
+            "user",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "search_memory", "arguments": { "query": "SHARED_APPROVED_RULE" } }
+            }),
+        )
+        .await;
+        assert!(after_appr["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SHARED_APPROVED_RULE"));
     }
 }

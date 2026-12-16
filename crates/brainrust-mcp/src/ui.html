@@ -133,27 +133,46 @@
       <button class="tab" onclick="showTab('settings', this)">Settings &amp; Quick Setup</button>
     </div>
 
-    <section id="tab-vaults" class="card">
-      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-        <h2 style="margin:0">Encrypted Vaults</h2>
-        <div class="row">
-          <input id="new-vault-name" placeholder="new_vault_name" />
-          <select id="new-vault-kind">
-            <option value="hot_active">hot_active</option>
-            <option value="cold_archive">cold_archive</option>
-            <option value="breakglass">breakglass</option>
-          </select>
-          <label style="font-size:0.85rem"><input type="checkbox" id="new-vault-local" /> Local-Only</label>
-          <button class="primary" onclick="createVault()">Create Vault</button>
+    <section id="tab-vaults">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <h2 style="margin:0">Encrypted Vaults &amp; Per-Vault Governance</h2>
+          <div class="row">
+            <input id="new-vault-name" placeholder="new_vault_name" />
+            <select id="new-vault-kind">
+              <option value="hot_active">hot_active</option>
+              <option value="cold_archive">cold_archive</option>
+              <option value="breakglass">breakglass</option>
+            </select>
+            <label style="font-size:0.85rem"><input type="checkbox" id="new-vault-local" /> Local-Only</label>
+            <button class="primary" onclick="createVault()">Create Vault</button>
+          </div>
         </div>
+        <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
+          <strong>AI Access:</strong> <code>Local AI Only</code> blocks cloud LLMs. <strong>Write Policy:</strong> <code>open</code> (default), <code>propose</code> (non-admins submit proposals for Admin approval), or <code>admin_only</code>. <strong>Read Policy:</strong> <code>open</code> or <code>approval_required</code>.
+        </p>
+        <table>
+          <thead><tr><th>Vault</th><th>Kind</th><th>AI Access</th><th>Write Policy</th><th>Read Policy</th><th>Hot / Cold</th><th>Tomb / Ovr</th><th>Actions</th></tr></thead>
+          <tbody id="vaults-tbody"></tbody>
+        </table>
       </div>
-      <p style="color:var(--muted); font-size:0.84rem; margin:0 0 12px;">
-        <strong>AI Access:</strong> <code>Local AI Only</code> blocks cloud LLMs from reading that vault. <strong>Hot</strong> = active working memory; <strong>Cold</strong> = permanent archive/manuals; <strong>Overrides</strong> = your human corrections; <strong>Tombstoned</strong> = deleted notes you can restore in <em>History &amp; Undo</em>.
-      </p>
-      <table>
-        <thead><tr><th>Vault</th><th>Kind</th><th>AI Access</th><th>Hot</th><th>Cold</th><th>Tombstoned</th><th>Overrides</th><th>Files</th><th>Actions</th></tr></thead>
-        <tbody id="vaults-tbody"></tbody>
-      </table>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <div class="row">
+            <h2 style="margin:0">Community Knowledge Proposals</h2>
+            <span id="proposals-pending-pill" class="pill">0 pending</span>
+          </div>
+          <button onclick="loadProposals()">Refresh Proposals</button>
+        </div>
+        <p style="color:var(--muted); font-size:0.84rem; margin:0 0 10px;">
+          When a vault's Write Policy is set to <strong>Admin Approval (Propose)</strong>, standard LDAP/Open WebUI users submit encrypted additions or corrections here for an administrator to approve or reject.
+        </p>
+        <table>
+          <thead><tr><th>Prop ID</th><th>Vault</th><th>Submitted By</th><th>Action / Project</th><th>Proposed Content</th><th>Status</th><th>Decision</th></tr></thead>
+          <tbody id="proposals-tbody"></tbody>
+        </table>
+      </div>
     </section>
 
     <section id="tab-breakglass" class="hidden">
@@ -355,10 +374,17 @@
             <label style="min-width:140px; font-size:0.88rem">Active Default Vault</label>
             <select id="set-active-vault" style="flex:1"></select>
           </div>
-          <label class="row" style="font-size:0.88rem; margin-bottom:12px">
+          <label class="row" style="font-size:0.88rem; margin-bottom:10px">
             <input type="checkbox" id="set-bg-secrets" />
             <span>Allow encrypted passwords &amp; API tokens inside <code>breakglass</code> (still blocked in <code>personal</code>/<code>shared</code>)</span>
           </label>
+          <label class="row" style="font-size:0.88rem; margin-bottom:6px">
+            <input type="checkbox" id="set-trust-owui" />
+            <span><strong>Enterprise LDAP Mode:</strong> Trust Open WebUI forwarded user headers (<code>X-OpenWebUI-User-Email</code> &amp; <code>X-OpenWebUI-User-Role</code>) for automatic per-user private vaults &amp; admin approval governance</span>
+          </label>
+          <p style="color:var(--muted); font-size:0.8rem; margin:0 0 12px;">
+            Only enable LDAP Mode when <strong>Allowed IPs</strong> or <strong>MCP Bearer Auth</strong> restricts <code>/mcp</code> to your Open WebUI host. For department silos, add <code>/mcp?team=engineering</code> in Open WebUI and lock it to that Open WebUI Group.
+          </p>
           <button class="primary" onclick="saveSettings()">Save Vault Policy</button>
         </div>
 
@@ -588,6 +614,7 @@ async function refreshAll() {
     renderVaults();
     populateVaultSelects();
     await loadBreakglass();
+    await loadProposals();
     checkUnlockPath();
   } catch (e) {
     if (e.message !== 'Unauthorized') toast(e.message);
@@ -644,21 +671,91 @@ function renderVaults() {
   state.vaults.forEach(v => {
     const tr = document.createElement('tr');
     const isAct = v.vault_name === state.activeVault;
+    const wp = v.write_policy || 'open';
+    const rp = v.read_policy || 'open';
+    const pendBadge = v.pending_proposals ? ` <span class="pill warn">${v.pending_proposals} pending</span>` : '';
     tr.innerHTML = `
-      <td><code>${v.vault_name}</code> ${isAct ? '<span class="pill ok">active</span>' : ''}</td>
-      <td>${v.vault_kind}</td>
+      <td><code>${escHtml(v.vault_name)}</code> ${isAct ? '<span class="pill ok">active</span>' : ''}${pendBadge}</td>
+      <td>${escHtml(v.vault_kind)}</td>
       <td><span class="pill ${v.local_inference_only ? 'warn' : 'ok'}">${v.local_inference_only ? 'Local AI Only' : 'Local + Cloud AI'}</span></td>
-      <td>${v.active_hot_chunks}</td>
-      <td>${v.active_cold_chunks}</td>
-      <td>${v.tombstoned_chunks}</td>
-      <td>${v.human_overrides}</td>
-      <td>${v.manifest_files}</td>
+      <td>
+        <select onchange="updateVaultPolicy('${escHtml(v.vault_name)}', this.value, null)" style="padding:4px 6px; font-size:0.8rem">
+          <option value="open" ${wp === 'open' ? 'selected' : ''}>open (default)</option>
+          <option value="propose" ${wp === 'propose' ? 'selected' : ''}>propose (admin approval)</option>
+          <option value="admin_only" ${wp === 'admin_only' ? 'selected' : ''}>admin_only</option>
+        </select>
+      </td>
+      <td>
+        <select onchange="updateVaultPolicy('${escHtml(v.vault_name)}', null, this.value)" style="padding:4px 6px; font-size:0.8rem">
+          <option value="open" ${rp === 'open' ? 'selected' : ''}>open</option>
+          <option value="approval_required" ${rp === 'approval_required' ? 'selected' : ''}>approval_required</option>
+        </select>
+      </td>
+      <td>${v.active_hot_chunks} / ${v.active_cold_chunks}</td>
+      <td>${v.tombstoned_chunks} / ${v.human_overrides}</td>
       <td class="row">
-        <button onclick="setActiveVault('${v.vault_name}')">Set Active</button>
-        <button onclick="toggleEgress('${v.vault_name}', ${!v.local_inference_only})">${v.local_inference_only ? 'Allow Cloud AI' : 'Restrict to Local AI'}</button>
+        <button onclick="setActiveVault('${escHtml(v.vault_name)}')">Set Active</button>
+        <button onclick="toggleEgress('${escHtml(v.vault_name)}', ${!v.local_inference_only})">${v.local_inference_only ? 'Allow Cloud AI' : 'Local Only'}</button>
       </td>`;
     tb.appendChild(tr);
   });
+}
+
+async function updateVaultPolicy(name, write_policy, read_policy) {
+  const payload = {};
+  if (write_policy !== null) payload.write_policy = write_policy;
+  if (read_policy !== null) payload.read_policy = read_policy;
+  await api(`/api/v1/vaults/${encodeURIComponent(name)}/policy`, 'POST', payload);
+  toast(`Updated governance policy on ${name}`);
+  await refreshAll();
+}
+
+async function loadProposals() {
+  const res = await api('/api/v1/proposals');
+  const list = res.proposals || [];
+  const pendingCount = list.filter(p => p.status === 'pending').length;
+  const pill = document.getElementById('proposals-pending-pill');
+  if (pill) {
+    pill.textContent = `${pendingCount} pending`;
+    pill.className = 'pill ' + (pendingCount > 0 ? 'warn' : 'ok');
+  }
+  const tb = document.getElementById('proposals-tbody');
+  if (!tb) return;
+  tb.innerHTML = '';
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">No knowledge proposals yet. Set a vault\'s Write Policy to <code>propose</code> to require Admin approval for non-admin writes.</td></tr>';
+    return;
+  }
+  list.forEach(p => {
+    const tr = document.createElement('tr');
+    const stCls = p.status === 'pending' ? 'warn' : (p.status === 'approved' ? 'ok' : 'danger');
+    const detail = p.wrong_fact
+      ? `<strong>${escHtml(p.content)}</strong><br/><span style="color:var(--muted); font-size:0.78rem">supersedes: ${escHtml(p.wrong_fact)}</span>`
+      : escHtml(p.content);
+    tr.innerHTML = `
+      <td><code>${escHtml(p.prop_id)}</code></td>
+      <td><code>${escHtml(p.vault_name)}</code></td>
+      <td>${escHtml(p.proposer_user_id)}</td>
+      <td>${escHtml(p.action)} / <code>${escHtml(p.project_id)}</code></td>
+      <td style="max-width:300px; word-break:break-word">${detail}</td>
+      <td><span class="pill ${stCls}">${escHtml(p.status)}</span></td>
+      <td class="row">
+        ${p.status === 'pending'
+          ? `<button class="ok" onclick="decideProposal('${escHtml(p.vault_name)}','${escHtml(p.prop_id)}',true)">Approve</button>
+             <button class="danger" onclick="decideProposal('${escHtml(p.vault_name)}','${escHtml(p.prop_id)}',false)">Reject</button>`
+          : `<span style="color:var(--muted); font-size:0.78rem">${escHtml(p.reviewed_by || '')}</span>`}
+      </td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function decideProposal(vault, prop_id, approve) {
+  const endpoint = approve ? '/api/v1/proposals/approve' : '/api/v1/proposals/reject';
+  const res = await api(endpoint, 'POST', { vault, prop_id });
+  toast(approve
+    ? `Approved ${prop_id} (tx ${res.committed_tx_id || 'ok'})`
+    : `Rejected ${prop_id}`);
+  await refreshAll();
 }
 
 async function createVault() {
@@ -1009,6 +1106,8 @@ async function loadSettings() {
     activeSel.value = s.active_vault;
   }
   document.getElementById('set-bg-secrets').checked = !!s.allow_breakglass_secrets;
+  const trustEl = document.getElementById('set-trust-owui');
+  if (trustEl) trustEl.checked = !!s.trust_openwebui_headers;
   const hostSel = document.getElementById('set-http-host');
   if (![...hostSel.options].some(o => o.value === s.http_host)) {
     const opt = document.createElement('option');
@@ -1052,6 +1151,7 @@ async function saveSettings() {
   const payload = {
     active_vault: document.getElementById('set-active-vault').value,
     allow_breakglass_secrets: document.getElementById('set-bg-secrets').checked,
+    trust_openwebui_headers: !!document.getElementById('set-trust-owui')?.checked,
     http_host: document.getElementById('set-http-host').value,
     http_port: parseInt(document.getElementById('set-http-port').value, 10),
     verifier_enabled: document.getElementById('set-ver-enabled').checked,
