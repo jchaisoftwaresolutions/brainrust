@@ -1,5 +1,6 @@
 pub mod config;
 pub mod crypto_vfs;
+pub mod distill;
 pub mod embeddings;
 pub mod export_graph;
 pub mod governance;
@@ -14,6 +15,7 @@ pub use config::{
     validate_ip_allowlist_entry, BrainRustConfig, EmbedderConfig, VerifierConfig,
 };
 pub use crypto_vfs::{init_sqlite_extensions, register_vault_key, unregister_vault_key, VFS_NAME};
+pub use distill::{DistillFormat, DistillManifest, DistillOptions};
 pub use embeddings::{
     download_default_models, download_hf_model, is_model_cached, model_subdir, CandleEmbedder,
     CandleReranker, DeterministicHashEmbedder, EmbeddingProvider, HttpEmbedder, LexicalReranker,

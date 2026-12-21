@@ -232,3 +232,31 @@ BrainRust stays zero-friction for solo/homelab installs by default (`trust_openw
 3. **Per-Vault Write & Read Governance**:
    - In **Vaults & AI Access**, every vault defaults to `write_policy = open` and `read_policy = open` (with `breakglass` defaulting to `approval_required`).
    - Switch `shared` (or any team vault) to **`propose`** so non-admin additions/corrections queue as encrypted **`prop:...`** proposals for Admins to approve or reject in the Web GUI or in chat (`/brainrust proposals`, `/brainrust approve prop:...`).
+
+---
+
+## 10. Turnkey LoRA / Fine-Tuning Dataset Distillation (`brainrust distill`)
+
+Once a vault has accumulated verified memories and human corrections, you can convert it directly into fine-tuning datasets for **Unsloth, TRL (`SFTTrainer` / `DPOTrainer`), or Axolotl** from either the CLI or the Web GUI (**Settings & Quick Setup → Distill LoRA / Fine-Tuning Training Dataset**):
+
+```bash
+# Teacher-LLM distilled ChatML dataset (incremental since last monthly run)
+brainrust distill \
+  --vault shared \
+  --since-last-run \
+  --teacher-url http://127.0.0.1:8080/v1 \
+  --teacher-model qwen3 \
+  --format chatml \
+  --eval-split 0.15 \
+  --replay-file ./baseline_replay.jsonl \
+  --out ./distill-2026-12/
+
+# Zero-LLM offline export (ChatML, Alpaca, DPO from human overrides, or CPT raw text)
+brainrust distill --vault shared --format dpo --force --out ./dpo-pairs/
+```
+
+Built-in safety & quality guarantees:
+- **Hard Break-Glass Exclusion**: `breakglass` vaults are unconditionally rejected, tombstoned chunks are skipped, and every output passes BrainRust's secret sanitation gate so credentials are never baked into model weights.
+- **Verification Quality Gate**: Teacher-generated answers are checked against their source chunks via `verify_claim` (1-token `logprobs` or Candle cross-encoder) to automatically drop hallucinated pairs.
+- **Local Cosine Deduplication & Leak-Free Eval Split**: Uses BrainRust's built-in `BAAI/bge-small-en-v1.5` embedder to drop near-duplicates and splits `train.jsonl` vs `eval.jsonl` strictly by **source chunk ID** so paraphrases of the same memory never leak across train and eval.
+- **Automatic DPO Pairs & Watermarks**: Active `human_overrides` (`corrected_fact` vs `wrong_claim`) are emitted automatically into `dpo.jsonl`, and `manifest.json` records the `tx:...` ledger watermark for `--since-last-run`.

@@ -1294,5 +1294,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("SHARED_APPROVED_RULE"));
+
+        // 4. Distill training dataset via /api/v1/distill (shared succeeds; breakglass strictly rejected)
+        let dist_dir = dir.path().join("distill_shared");
+        let dist_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/distill")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "vault": "shared",
+                    "format": "chatml",
+                    "force": true,
+                    "out_dir": dist_dir.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(dist_req).await.unwrap().status(), StatusCode::OK);
+        assert!(dist_dir.join("train.jsonl").exists());
+        assert!(dist_dir.join("eval.jsonl").exists());
+        assert!(dist_dir.join("manifest.json").exists());
+
+        let dist_bg = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/distill")
+            .header("content-type", "application/json")
+            .header("x-gui-token", &gui_tok)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({ "vault": "breakglass", "force": true })).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dist_bg).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

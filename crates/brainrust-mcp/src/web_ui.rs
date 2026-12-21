@@ -8,8 +8,9 @@ use axum::{
 };
 use brainrust_core::{
     hash_breakglass_passphrase, sanitize_vault_name, validate_ip_allowlist_entry,
-    verify_breakglass_passphrase, CallerContext, ChunkContext, ExportFormat, InferenceLocality,
-    ReadPolicy, SectionAction, Temperature, TrustTier, VaultKind, VerifierConfig, WritePolicy,
+    verify_breakglass_passphrase, CallerContext, ChunkContext, DistillFormat, DistillOptions,
+    ExportFormat, InferenceLocality, ReadPolicy, SectionAction, Temperature, TrustTier, VaultKind,
+    VerifierConfig, WritePolicy,
 };
 use brainrust_ingest::{discover_mempalace_path, import_mempalace, MemPalaceImportOptions};
 use chrono::Utc;
@@ -48,6 +49,7 @@ pub fn web_ui_routes() -> Router<Arc<McpState>> {
         .route("/api/v1/graph/{vault}", get(graph_handler))
         .route("/api/v1/section-action", post(section_action_handler))
         .route("/api/v1/export", post(export_handler))
+        .route("/api/v1/distill", post(distill_handler))
         .route("/api/v1/snapshots/{vault}", get(snapshots_list_handler).post(snapshots_create_handler))
         .route("/api/v1/snapshots/{vault}/rollback", post(snapshots_rollback_handler))
         .route("/api/v1/snapshots/{vault}/delete", post(snapshots_delete_handler))
@@ -1318,6 +1320,113 @@ async fn proposals_reject_handler(
     let guard = v_arc.lock().await;
     match guard.reject_proposal(&body.prop_id, body.review_note.as_deref(), &caller) {
         Ok(p) => Json(p).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DistillReq {
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    out_dir: Option<String>,
+    #[serde(default)]
+    include_cold: bool,
+    #[serde(default)]
+    since_last_run: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    eval_split: Option<f64>,
+    #[serde(default)]
+    teacher_url: Option<String>,
+    #[serde(default)]
+    teacher_model: Option<String>,
+    #[serde(default)]
+    use_verifier_as_teacher: bool,
+}
+
+async fn distill_handler(
+    State(state): State<Arc<McpState>>,
+    headers: HeaderMap,
+    Json(body): Json<DistillReq>,
+) -> Response {
+    if !is_gui_authorized(&state, &headers).await {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let target_vault = match body.vault.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => state.active_vault_name().await,
+    };
+    let clean_vault = match sanitize_vault_name(&target_vault) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let out_dir = match body
+        .out_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => std::path::PathBuf::from(custom),
+        None => state.data_dir().join("distill").join(&clean_vault),
+    };
+
+    let cfg = state.config.read().await.clone();
+    let (teacher_url, teacher_model, teacher_api_key) = if body.use_verifier_as_teacher {
+        if let Some(ref v) = cfg.verifier {
+            (
+                Some(v.chat_completions_url.clone()),
+                if v.model.trim().is_empty() {
+                    body.teacher_model.clone()
+                } else {
+                    Some(v.model.clone())
+                },
+                v.api_key
+                    .clone()
+                    .or_else(|| std::env::var("BRAINRUST_VERIFIER_API_KEY").ok()),
+            )
+        } else {
+            (body.teacher_url.clone(), body.teacher_model.clone(), None)
+        }
+    } else {
+        (body.teacher_url.clone(), body.teacher_model.clone(), None)
+    };
+
+    let opts = DistillOptions {
+        format: body
+            .format
+            .as_deref()
+            .map(DistillFormat::from_str_lossy)
+            .unwrap_or(DistillFormat::ChatMl),
+        include_cold: body.include_cold,
+        since_last_run: body.since_last_run,
+        force: body.force,
+        eval_split: body.eval_split.unwrap_or(0.15),
+        teacher_url,
+        teacher_model,
+        teacher_api_key,
+        ..Default::default()
+    };
+
+    let v_arc = match state.get_or_open_vault(&clean_vault).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut guard = v_arc.lock().await;
+    match guard
+        .distill_training_data(
+            &out_dir,
+            &opts,
+            &state.models,
+            state.verifier.as_deref(),
+            &gui_caller(),
+        )
+        .await
+    {
+        Ok(manifest) => Json(manifest).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

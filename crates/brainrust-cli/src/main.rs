@@ -9,9 +9,10 @@ use brainrust_core::{
     evaluate_with_reranker_fallback, generate_new_master_key, hash_breakglass_passphrase,
     list_vault_snapshots, load_master_key, prune_retry_loops, recover_from_mnemonic,
     rollback_vault_file, sanitize_vault_name, store_master_key, validate_ip_allowlist_entry,
-    verify_breakglass_passphrase, BrainRustConfig, CallerContext, ChunkContext, EmbedderConfig,
-    ExportFormat, InferenceLocality, LogprobVerifier, MemoryModels, SnapshotRetentionPolicy,
-    StagingTurn, Temperature, TrustTier, Vault, VaultInitMeta, VaultKind, VerifierConfig,
+    verify_breakglass_passphrase, BrainRustConfig, CallerContext, ChunkContext, DistillFormat,
+    DistillOptions, EmbedderConfig, ExportFormat, InferenceLocality, LogprobVerifier,
+    MemoryModels, SnapshotRetentionPolicy, StagingTurn, Temperature, TrustTier, Vault,
+    VaultInitMeta, VaultKind, VerifierConfig,
 };
 use brainrust_ingest::{
     discover_mempalace_path, import_mempalace, ingest_path, IngestOptions, MemPalaceImportOptions,
@@ -322,6 +323,54 @@ enum Commands {
         #[arg(long)]
         include_breakglass: bool,
     },
+    /// Distill verified non-Break-Glass memories & human overrides into LoRA/SFT/DPO/CPT training JSONL datasets
+    Distill {
+        /// Output directory for train.jsonl, eval.jsonl, optional dpo.jsonl, and manifest.json
+        #[arg(long, default_value = "brainrust-distill")]
+        out: PathBuf,
+        /// Vault name to distill (defaults to active vault; breakglass is strictly excluded)
+        #[arg(long)]
+        vault: Option<String>,
+        /// Output format: chatml | alpaca | dpo | cpt
+        #[arg(long, default_value = "chatml")]
+        format: String,
+        /// Only distill memories & overrides added since the last distillation watermark
+        #[arg(long)]
+        since_last_run: bool,
+        /// Include Cold Archive / reference chunks in addition to Hot working memory
+        #[arg(long)]
+        include_cold: bool,
+        /// Minimum eligible record threshold before distilling (bypass with --force)
+        #[arg(long, default_value_t = 20)]
+        min_chunks: usize,
+        /// Bypass minimum eligible record threshold
+        #[arg(long)]
+        force: bool,
+        /// Held-out eval split fraction grouped by source chunk ID (0.0..=0.5)
+        #[arg(long, default_value_t = 0.15)]
+        eval_split: f64,
+        /// Cosine similarity threshold for local embedding deduplication (default: 0.92)
+        #[arg(long, default_value_t = 0.92)]
+        dedup_threshold: f32,
+        /// Optional OpenAI-compatible teacher LLM base URL (e.g. http://127.0.0.1:8080/v1)
+        #[arg(long)]
+        teacher_url: Option<String>,
+        /// Teacher model ID (required when --teacher-url is supplied)
+        #[arg(long)]
+        teacher_model: Option<String>,
+        /// Optional API key for --teacher-url (or BRAINRUST_TEACHER_API_KEY env var)
+        #[arg(long, env = "BRAINRUST_TEACHER_API_KEY")]
+        teacher_api_key: Option<String>,
+        /// Disable verify_claim quality filtering on teacher-generated pairs
+        #[arg(long)]
+        no_verify: bool,
+        /// Optional baseline JSONL file to blend into train.jsonl to prevent catastrophic forgetting
+        #[arg(long)]
+        replay_file: Option<PathBuf>,
+        /// Replay mix-in fraction of train.jsonl (default: 0.15)
+        #[arg(long, default_value_t = 0.15)]
+        replay_ratio: f64,
+    },
     /// Auto-register BrainRust stdio MCP into detected local AI clients (Claude Desktop, Claude Code, Cursor)
     InstallClients {
         /// Preview changes without modifying client configuration files
@@ -521,6 +570,43 @@ async fn main() -> Result<()> {
             format,
             include_breakglass,
         } => cmd_export(&data_dir, &out_dir, &vault, &format, include_breakglass),
+        Commands::Distill {
+            out,
+            vault,
+            format,
+            since_last_run,
+            include_cold,
+            min_chunks,
+            force,
+            eval_split,
+            dedup_threshold,
+            teacher_url,
+            teacher_model,
+            teacher_api_key,
+            no_verify,
+            replay_file,
+            replay_ratio,
+        } => {
+            cmd_distill(
+                &data_dir,
+                &out,
+                vault,
+                &format,
+                since_last_run,
+                include_cold,
+                min_chunks,
+                force,
+                eval_split,
+                dedup_threshold,
+                teacher_url,
+                teacher_model,
+                teacher_api_key,
+                !no_verify,
+                replay_file,
+                replay_ratio,
+            )
+            .await
+        }
         Commands::InstallClients { dry_run } => cmd_install_clients(&data_dir, dry_run),
         Commands::ImportMempalace {
             path,
@@ -1475,6 +1561,91 @@ fn cmd_export(
 
     if !exported_any {
         println!("No vaults were exported.");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_distill(
+    data_dir: &Path,
+    out_dir: &Path,
+    vault_arg: Option<String>,
+    format_arg: &str,
+    since_last_run: bool,
+    include_cold: bool,
+    min_chunks: usize,
+    force: bool,
+    eval_split: f64,
+    dedup_threshold: f32,
+    teacher_url: Option<String>,
+    teacher_model: Option<String>,
+    teacher_api_key: Option<String>,
+    verify_pairs: bool,
+    replay_file: Option<PathBuf>,
+    replay_ratio: f64,
+) -> Result<()> {
+    let cfg = BrainRustConfig::load_or_default(data_dir)?;
+    let (master_key, _) = load_master_key(data_dir)?;
+    let models = MemoryModels::from_config(&cfg.embedder, &BrainRustConfig::models_dir(data_dir))?;
+    let verifier = match &cfg.verifier {
+        Some(vc) if vc.enabled => LogprobVerifier::new(vc.clone()).ok(),
+        _ => None,
+    };
+
+    let vname = sanitize_vault_name(vault_arg.as_deref().unwrap_or(&cfg.active_vault))?;
+    let path = BrainRustConfig::vault_path(data_dir, &vname)?;
+    let mut vault = Vault::open_existing(&path, &master_key)?;
+    let caller = CallerContext {
+        user_id: "local".to_string(),
+        agent_id: "cli-distill".to_string(),
+        inference_locality: InferenceLocality::Local,
+    };
+
+    let opts = DistillOptions {
+        format: DistillFormat::from_str_lossy(format_arg),
+        include_cold,
+        since_last_run,
+        min_chunks,
+        force,
+        eval_split,
+        dedup_threshold,
+        teacher_url,
+        teacher_model,
+        teacher_api_key,
+        verify_pairs,
+        replay_file,
+        replay_ratio,
+        ..Default::default()
+    };
+
+    let m = vault
+        .distill_training_data(out_dir, &opts, &models, verifier.as_ref(), &caller)
+        .await?;
+
+    println!("BrainRust Training Dataset Distilled (`{}` -> {}):", m.vault_name, m.out_dir);
+    println!(
+        "  Format:   {} ({})",
+        m.format,
+        if m.used_teacher_llm {
+            format!("teacher={}", m.teacher_model.as_deref().unwrap_or("configured"))
+        } else {
+            "offline deterministic".to_string()
+        }
+    );
+    println!(
+        "  Sources:  {} active chunk(s), {} human override(s)",
+        m.source_chunks, m.source_overrides
+    );
+    println!(
+        "  Filtered: {} near-duplicate(s), {} unverified, {} secret-rejected",
+        m.dropped_duplicates, m.dropped_unverified, m.dropped_secrets
+    );
+    println!(
+        "  Output:   train.jsonl={} (+{} replay), eval.jsonl={} (leak-free), dpo.jsonl={}",
+        m.train_count, m.replay_mixed, m.eval_count, m.dpo_count
+    );
+    if let Some(tx) = &m.last_ledger_tx {
+        println!("  Watermark: epoch={} tx={}", m.new_watermark_epoch, tx);
     }
     Ok(())
 }

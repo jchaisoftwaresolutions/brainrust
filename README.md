@@ -78,6 +78,7 @@ This single command:
 - **Lossless Mutation Ledger & Undo**: Every `stage_note`, `record_human_correction`, `archive`, `forget`, and batch `ingest` records a `tx:...` ledger entry enabling full state restoration (`/brainrust undo`).
 - **Encrypted Snapshots & Time-Travel Rollbacks (`12h` / `7d` / `2w` / `1mo`)**: Automatic hourly AES-256-GCM encrypted point-in-time vault snapshots (skipping unchanged vaults via SHA-256) with GFS-style tiered retention across **Last 12 hours**, **7 days**, **2 weeks**, and **1 month**, live hot-reload rollback in the Web GUI (`/?tab=history`) or CLI (`brainrust snapshots rollback 7d`), and an automatic `pre_rollback` safety snapshot before every restore.
 - **Enterprise LDAP / Open WebUI Multi-User & Per-Vault Governance**: Opt-in `trust_openwebui_headers` mode reads Open WebUI's forwarded LDAP identity headers (`X-OpenWebUI-User-Email`, `X-OpenWebUI-User-Role`) to isolate every user into their own encrypted `user_<slug>.brvault`, supports group-scoped department endpoints (`/mcp?team=engineering`), and provides per-vault `write_policy` (`open` default, `propose` Admin Approval queue, `admin_only`) and `read_policy` (`open`, `approval_required`).
+- **Turnkey LoRA / Fine-Tuning Dataset Distillation (`brainrust distill`)**: Convert verified non-Break-Glass memories and `human_overrides` into **Unsloth / TRL / Axolotl-ready** `train.jsonl`, leak-free `eval.jsonl` (grouped by source chunk ID), automatic `dpo.jsonl` preference pairs, and `manifest.json` (`--format chatml|alpaca|dpo|cpt`, optional local teacher LLM + `verify_claim` quality gate, local `bge-small` cosine deduplication, `--since-last-run` ledger watermark, and anti-forgetting `--replay-file` mix-in).
 - **Logprobs Claim Verifier (`verify_claim`)**: Optional 1-token `YES`/`NO` `logprobs` certainty check against local OpenAI-compatible inference servers (with deterministic cross-encoder fallback) so small models avoid stated-confidence overconfidence.
 - **Dual-Era MCP Server**: Simultaneous `stdio` + Axum Streamable HTTP (`/mcp`) supporting MCP `2026-07-28`, `2025-11-25`, and earlier specs.
 
@@ -88,7 +89,7 @@ This single command:
 - [`crates/brainrust-core`](crates/brainrust-core) — Encrypted SQLite VFS, key manager, sanitation gate, Candle embedder/reranker, `logprobs` verifier, vault engine, ledger undo.
 - [`crates/brainrust-ingest`](crates/brainrust-ingest) — Incremental `SHA-256`/`mtime` file & document (`PDF`, `DOCX`, `CSV`, Markdown, code) ingestion.
 - [`crates/brainrust-mcp`](crates/brainrust-mcp) — Dual-era MCP server (`stdio` + Axum HTTP) + embedded localhost Web GUI (`ui.html`).
-- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `snapshots`, `verify`, `ui`, `unlock`, `set-breakglass-passphrase`, `export`, `import-mempalace`, `setup-hermes`, `install-clients`, `hook-stage`, `recover`).
+- [`crates/brainrust-cli`](crates/brainrust-cli) — `brainrust` binary (`setup`, `service`, `init`, `serve`, `ingest`, `search`, `stage`, `status`, `history`, `undo`, `snapshots`, `verify`, `ui`, `unlock`, `set-breakglass-passphrase`, `export`, `distill`, `import-mempalace`, `setup-hermes`, `install-clients`, `hook-stage`, `recover`).
 
 ---
 

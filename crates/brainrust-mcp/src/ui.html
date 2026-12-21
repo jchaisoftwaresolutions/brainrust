@@ -503,6 +503,36 @@
       </div>
 
       <div class="card">
+        <h3>Distill LoRA / Fine-Tuning Training Dataset</h3>
+        <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
+          Convert verified memories and human overrides into Unsloth / TRL / Axolotl-ready <code>train.jsonl</code>, leak-free <code>eval.jsonl</code> (grouped by source chunk ID), optional <code>dpo.jsonl</code> preference pairs, and <code>manifest.json</code>. <code>breakglass</code> vaults are strictly excluded.
+        </p>
+        <div class="row" style="margin-bottom:8px">
+          <select id="dist-vault"></select>
+          <select id="dist-format">
+            <option value="chatml">ChatML (messages — Unsloth / TRL / Axolotl)</option>
+            <option value="alpaca">Alpaca (instruction / input / output)</option>
+            <option value="dpo">DPO (prompt / chosen / rejected from overrides)</option>
+            <option value="cpt">CPT (raw clean text for Continued Pre-Training)</option>
+          </select>
+          <input id="dist-eval-split" type="number" step="0.05" min="0" max="0.5" value="0.15" style="width:90px" title="Eval split fraction (0.0 to 0.5)" />
+          <label style="font-size:0.83rem"><input type="checkbox" id="dist-cold" /> Include Cold</label>
+          <label style="font-size:0.83rem"><input type="checkbox" id="dist-since" /> Since Last Run</label>
+          <label style="font-size:0.83rem"><input type="checkbox" id="dist-force" checked /> Bypass Min-Chunks</label>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="dist-teacher-url" placeholder="Optional Teacher LLM URL (e.g. http://127.0.0.1:8080/v1 — blank = zero-LLM offline mode)" style="flex:1; min-width:240px" />
+          <input id="dist-teacher-model" placeholder="Teacher Model ID (optional)" style="width:180px" />
+          <label style="font-size:0.83rem"><input type="checkbox" id="dist-use-verifier" /> Use Verifier LLM</label>
+        </div>
+        <div class="row">
+          <input id="dist-out-dir" placeholder="Optional output directory (defaults to <data_dir>/distill/<vault>)" style="flex:1; min-width:240px" />
+          <button class="ok" onclick="runDistill()">Generate Training Dataset</button>
+        </div>
+        <div id="dist-result" class="chunk hidden" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card">
         <h3>Migrate from MemPalace / Hermes</h3>
         <p style="color:var(--muted); font-size:0.84rem; margin-top:0">
           Read-only import from <code>chroma.sqlite3</code>, <code>sqlite_exact.sqlite3</code>, <code>knowledge_graph.sqlite3</code>, <code>diary.jsonl</code>, or a <code>mempalace export</code> folder. Your existing MemPalace files are never modified, and every import logs one reversible ledger transaction.
@@ -582,7 +612,7 @@ function showTab(name, btn) {
 
 function populateVaultSelects() {
   const names = state.vaults.map(v => v.vault_name);
-  ['search-vault','stage-vault','corr-vault','map-vault','history-vault','audit-vault','set-active-vault','imp-mp-vault','exp-vault'].forEach(id => {
+  ['search-vault','stage-vault','corr-vault','map-vault','history-vault','audit-vault','set-active-vault','imp-mp-vault','exp-vault','dist-vault'].forEach(id => {
     const sel = document.getElementById(id);
     if (!sel) return;
     const prev = sel.value;
@@ -1267,6 +1297,37 @@ async function runAuditExport() {
     ).join('');
     box.innerHTML = `<strong>Plain-Text Export Ready</strong> (<code>${escHtml(res.format)}</code>)<ul style="margin:6px 0 0; padding-left:18px">${lines || '<li>No non-Break-Glass vaults exported</li>'}</ul>`;
     toast('Plain-text audit export written');
+  } catch (e) {
+    box.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
+    toast(e.message);
+  }
+}
+
+async function runDistill() {
+  const vault = document.getElementById('dist-vault').value || state.activeVault;
+  const format = document.getElementById('dist-format').value || 'chatml';
+  const eval_split = parseFloat(document.getElementById('dist-eval-split').value || '0.15');
+  const include_cold = document.getElementById('dist-cold').checked;
+  const since_last_run = document.getElementById('dist-since').checked;
+  const force = document.getElementById('dist-force').checked;
+  const teacher_url = document.getElementById('dist-teacher-url').value.trim() || null;
+  const teacher_model = document.getElementById('dist-teacher-model').value.trim() || null;
+  const use_verifier_as_teacher = document.getElementById('dist-use-verifier').checked;
+  const out_dir = document.getElementById('dist-out-dir').value.trim() || null;
+  const box = document.getElementById('dist-result');
+  box.classList.remove('hidden');
+  box.textContent = 'Distilling verified memories into training JSONL...';
+  try {
+    const m = await api('/api/v1/distill', 'POST', {
+      vault, format, eval_split, include_cold, since_last_run, force,
+      teacher_url, teacher_model, use_verifier_as_teacher, out_dir
+    });
+    box.innerHTML = `<strong>Training Dataset Ready</strong> (<code>${escHtml(m.format)}</code> &rarr; <code>${escHtml(m.out_dir)}</code>)<br/>
+      Train: <strong>${m.train_count}</strong> &bull; Eval (leak-free): <strong>${m.eval_count}</strong> &bull; DPO pairs: <strong>${m.dpo_count}</strong> &bull;
+      Source chunks/overrides: ${m.source_chunks}/${m.source_overrides} &bull;
+      Dropped (dup/unverified/secret): ${m.dropped_duplicates}/${m.dropped_unverified}/${m.dropped_secrets}` +
+      (m.used_teacher_llm ? ` &bull; Teacher: <code>${escHtml(m.teacher_model || '')}</code>` : ' &bull; Mode: offline deterministic');
+    toast(`Distilled ${m.train_count} train + ${m.eval_count} eval examples`);
   } catch (e) {
     box.innerHTML = `<span style="color:var(--danger)">${escHtml(e.message)}</span>`;
     toast(e.message);
